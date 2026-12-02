@@ -410,7 +410,7 @@ function editTrip(trip) {
         trip ? render() : (location.hash = '#/trip/' + t.id);
       };
       if (trip) $('#tdel', el).onclick = async () => {
-        if (!confirm('Delete this trip and its day plans? Restaurants are kept.')) return;
+        if (!confirm('Delete this trip with its day plans and spending? Restaurants and places are kept.')) return;
         await del('trips', t.id); close(); location.hash = '#/trips';
       };
       if (!trip) $('#tn', el).focus();
@@ -423,7 +423,7 @@ route(/^#\/trip\/([^/]+)$/, async id => {
   if (!t) return (location.hash = '#/trips');
   if (repairDays(t)) await put('trips', t);
   const rest = Object.fromEntries((await all('restaurants')).map(r => [r.id, r]));
-  setHeader(t.name, { back: true, actions: `<a class="btn icon" href="#/map?trip=${esc(t.id)}" aria-label="Show this trip on the map">🧭</a> <button class="btn icon" id="edt" aria-label="Edit trip">✏️</button>` });
+  setHeader(t.name, { back: true, actions: `<a class="btn icon" href="#/trip/${esc(t.id)}/money" aria-label="Spending">💰</a> <a class="btn icon" href="#/map?trip=${esc(t.id)}" aria-label="Show this trip on the map">🧭</a> <button class="btn icon" id="edt" aria-label="Edit trip">✏️</button>` });
   $('#edt').onclick = () => editTrip(t);
   const today = todayISO();
   if (!t.days.length) {
@@ -435,7 +435,9 @@ route(/^#\/trip\/([^/]+)$/, async id => {
   for (const d of t.days) { const s = sbd[d.id]; if (s) (stopDates[s.id] ||= []).push(d.date); }
   const unassigned = t.days.filter(d => !sbd[d.id] && d.date >= t.start && d.date <= t.end).length;
   let prevStop;
-  app.innerHTML = `<p class="muted small">${esc(stopsSummary(t))}${unassigned && tripStops(t).length ? ` · <a class="link" href="#" id="assign">${unassigned} day${unassigned === 1 ? '' : 's'} not assigned to a city</a>` : ''}</p>` + t.days.map((d, i) => {
+  const exps = tripExps(t);
+  app.innerHTML = `<p class="muted small">${esc(stopsSummary(t))}${unassigned && tripStops(t).length ? ` · <a class="link" href="#" id="assign">${unassigned} day${unassigned === 1 ? '' : 's'} not assigned to a city</a>` : ''}</p>
+    <a class="card row" href="#/trip/${esc(t.id)}/money" style="text-decoration:none;color:inherit;padding:10px 14px"><span style="font-size:22px">💰</span><span class="grow">${exps.length ? `<b>${esc(totalText(t, exps))}</b> spent${t.budget > 0 && !sumUp(t, exps).noRate.length ? ` <span class="muted small">of ${money(t.budget, HOME_CUR)} budget</span>` : ''}` : '<b>Spending</b> <span class="muted small">· track what you spend</span>'}</span><span class="link">Open ›</span></a>` + t.days.map((d, i) => {
     const s = sbd[d.id];
     let head = '';
     if ((s && s !== prevStop) || (!s && prevStop)) {
@@ -461,13 +463,15 @@ route(/^#\/trip\/([^/]+)$/, async id => {
         </div></div>`;
       }).join('')}
       <div class="row dayadd" style="margin-top:10px"><button class="btn grow" data-additem="${d.id}">+ Plan</button><button class="btn grow" data-addfood="${d.id}">+ Restaurant</button><button class="btn grow" data-addplace="${d.id}">+ Place</button></div>
+      <div class="small" style="margin-top:8px">${(() => { const de = exps.filter(e => e.date === d.date); return de.length ? `<a class="link" href="#/trip/${esc(t.id)}/money?d=${d.date}">💰 ${esc(totalText(t, de))} spent</a> · ` : ''; })()}<a class="link" href="#" data-addexp="${d.date}">+ Expense</a></div>
     </section>`;
   }).join('');
   $('#assign') && ($('#assign').onclick = e => { e.preventDefault(); editTrip(t); });
   app.onclick = e => {
-    const b = e.target.closest('[data-additem],[data-addfood],[data-addplace],[data-itemedit],[data-dayedit]');
+    const b = e.target.closest('[data-additem],[data-addfood],[data-addplace],[data-itemedit],[data-dayedit],[data-addexp]');
     if (!b) return;
     e.preventDefault();
+    if (b.dataset.addexp) editExpense(t, null, { date: b.dataset.addexp });
     if (b.dataset.additem) editItem(t, b.dataset.additem);
     if (b.dataset.addfood) pickForDay(t, b.dataset.addfood, 'food');
     if (b.dataset.addplace) pickForDay(t, b.dataset.addplace, 'place');
@@ -506,6 +510,247 @@ function editItem(t, dayId, itemId) {
       if (itemId) $('#idel', el).onclick = async () => { d.items = d.items.filter(x => x.id !== it.id); await put('trips', t); close(); render(); };
     });
 }
+
+// ======================================================================
+// SPENDING: a general expense list for each trip. Every expense has a date, amount, currency and type,
+// plus an optional note and an optional link to a saved restaurant or place.
+// Stored on the trip (t.expenses) so backups and restores include them. Exchange rates are typed in by hand
+// (t.currencies = [{ code, rate }] where rate is rupees for 1 unit), so it works offline with no accounts.
+// ======================================================================
+const HOME_CUR = 'INR';
+const EXP_CATS = [['food', '🍜', 'Food & drink'], ['transport', '🚕', 'Transport'], ['stay', '🏨', 'Stay'], ['activity', '🎟️', 'Tickets & activities'], ['shopping', '🛍️', 'Shopping'], ['other', '💸', 'Other']];
+const COMMON_CUR = ['JPY', 'THB', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'MYR', 'VND', 'IDR', 'KRW', 'LKR', 'NPR', 'AUD', 'NZD', 'CHF', 'HKD', 'CNY', 'TRY', 'CAD', 'QAR', 'SAR', 'MVR', 'PHP', 'TWD'];
+const expCat = k => EXP_CATS.find(c => c[0] === k) || EXP_CATS[EXP_CATS.length - 1];
+const tripCurs = t => (t.currencies ||= []);
+const tripExps = t => (t.expenses ||= []);
+function money(n, cur) {
+  n = Math.round(n * 100) / 100;
+  if (cur === HOME_CUR && Math.abs(n) >= 100) n = Math.round(n); // converted rupees: whole rupees are enough
+  const frac = Number.isInteger(n) || Math.abs(n) >= 1000 ? 0 : 2;
+  try { return new Intl.NumberFormat(cur === HOME_CUR ? 'en-IN' : 'en', { style: 'currency', currency: cur, currencyDisplay: 'narrowSymbol', minimumFractionDigits: frac, maximumFractionDigits: frac }).format(n); }
+  catch { return (Math.round(n * 100) / 100).toLocaleString() + ' ' + cur; }
+}
+const curRate = (t, cur) => cur === HOME_CUR ? 1 : (tripCurs(t).find(c => c.code === cur)?.rate || 0);
+const inRupees = (t, e) => { const k = curRate(t, e.currency); return k ? e.amount * k : null; };
+const parseAmount = s => { const n = parseFloat(String(s || '').replace(/[,\s]/g, '')); return isFinite(n) ? n : NaN; };
+// Totals for a list of expenses: rupees (where a rate is known) and the amount in each currency.
+function sumUp(t, list) {
+  const byCur = {}, noRate = new Set(); let inr = 0;
+  for (const e of list) { byCur[e.currency] = (byCur[e.currency] || 0) + e.amount; const v = inRupees(t, e); if (v === null) noRate.add(e.currency); else inr += v; }
+  return { inr, byCur, noRate: [...noRate] };
+}
+const curLine = s => Object.entries(s.byCur).sort((a, b) => (a[0] === HOME_CUR) - (b[0] === HOME_CUR)).map(([c, n]) => money(n, c)).join(' + ');
+// One line for a day or a trip: "₹2,300" or, if no rate is set yet, the amounts in their own currency.
+const totalText = (t, list) => { const s = sumUp(t, list); return s.noRate.length ? curLine(s) : money(s.inr, HOME_CUR); };
+function defaultExpDate(t) {
+  const today = todayISO();
+  if (t.start && t.end && today > t.end) return t.start;
+  return today;
+}
+
+// Add or edit one expense. opts.trips lets you pick the trip (used from a restaurant or place page).
+async function editExpense(trip, exp, opts = {}) {
+  const trips = opts.trips || [trip];
+  let t = trip;
+  const e = exp ? { ...exp } : { id: uid(), date: opts.date || defaultExpDate(t), amount: 0, currency: t.lastCur || tripCurs(t)[0]?.code || HOME_CUR, cat: '', note: '', restaurantId: opts.placeId || null, placeName: '', created: Date.now() };
+  const saved = await all('restaurants');
+  const byId = Object.fromEntries(saved.map(r => [r.id, r]));
+  if (!e.cat) e.cat = e.restaurantId && byId[e.restaurantId] ? (kindOf(byId[e.restaurantId]) === 'food' ? 'food' : 'activity') : '';
+  const placeOptions = () => {
+    const onTrip = new Set(), cities = new Set(tripStops(t).map(s => s.city.toLowerCase()));
+    for (const d of t.days || []) for (const it of d.items) if (it.restaurantId) onTrip.add(it.restaurantId);
+    const near = saved.filter(r => onTrip.has(r.id) || cities.has((r.city || '').toLowerCase())), rest = saved.filter(r => !near.includes(r));
+    const opt = r => `<option value="${esc(r.id)}" ${r.id === e.restaurantId ? 'selected' : ''}>${chipIcon(r)} ${esc(r.name)}${r.city ? ' · ' + esc(r.city) : ''}</option>`;
+    const byName = (a, b) => a.name.localeCompare(b.name);
+    return `<option value="">None</option>${e.restaurantId && !byId[e.restaurantId] && e.placeName ? `<option value="" selected>${esc(e.placeName)} (deleted)</option>` : ''}
+      ${near.length ? `<optgroup label="On this trip">${near.sort(byName).map(opt).join('')}</optgroup>` : ''}
+      ${rest.length ? `<optgroup label="${near.length ? 'Other saved' : 'Saved restaurants and places'}">${rest.sort(byName).map(opt).join('')}</optgroup>` : ''}`;
+  };
+  const curOptions = () => [...tripCurs(t).map(c => c.code), HOME_CUR].map(c => `<option value="${c}" ${c === e.currency ? 'selected' : ''}>${c === HOME_CUR ? '₹ INR' : esc(c)}</option>`).join('') + '<option value="__new">＋ Other…</option>';
+  sheet(`<h2>${exp ? 'Edit expense' : 'Add expense'}</h2>
+    ${trips.length > 1 ? `<label class="f">Trip</label><select id="etrip">${trips.map(x => `<option value="${esc(x.id)}" ${x.id === t.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>` : ''}
+    <div class="row"><div class="grow"><label class="f">Amount</label><input id="ea" inputmode="decimal" placeholder="0" value="${e.amount || ''}" autocomplete="off"></div>
+    <div style="width:118px"><label class="f">Currency</label><select id="ec">${curOptions()}</select></div></div>
+    <div id="enew" class="row" hidden style="margin-top:6px"><input id="encode" list="curl" maxlength="3" placeholder="JPY" style="width:90px;text-transform:uppercase"><span class="small muted" style="flex:none">1 =&nbsp;₹</span><input id="enrate" class="grow" inputmode="decimal" placeholder="Rate, e.g. 0.56"></div>
+    <datalist id="curl">${COMMON_CUR.map(c => `<option value="${c}">`).join('')}</datalist>
+    <div class="small muted" id="einr" style="margin-top:4px;min-height:1.2em"></div>
+    <label class="f">Type</label>
+    <div class="chips" id="ecat" style="flex-wrap:wrap">${EXP_CATS.map(([k, ic, l]) => `<button type="button" class="chip ${e.cat === k ? 'on' : ''}" data-cat="${k}">${ic} ${l}</button>`).join('')}</div>
+    <label class="f">Date</label><input id="ed" type="date" value="${esc(e.date)}">
+    <label class="f">What for (optional)</label><input id="en" value="${esc(e.note)}" placeholder="Taxi to the hotel, museum tickets…">
+    <label class="f">Linked restaurant or place (optional)</label><select id="ep">${placeOptions()}</select>
+    <div class="row" style="margin-top:16px">${exp ? '<button class="btn danger" id="edel">Delete</button>' : ''}<span class="grow"></span><button class="btn primary" id="esave">Save</button></div>`,
+    (el, close) => {
+      const cur = () => $('#ec', el).value === '__new' ? $('#encode', el).value.trim().toUpperCase() : $('#ec', el).value;
+      const hint = () => {
+        const a = parseAmount($('#ea', el).value), c = cur();
+        const k = $('#ec', el).value === '__new' ? parseAmount($('#enrate', el).value) : curRate(t, c);
+        $('#einr', el).textContent = c === HOME_CUR || !(a > 0) ? '' : k > 0 ? `≈ ${money(a * k, HOME_CUR)} at 1 ${c} = ₹${k}` : `No rupee rate for ${c} yet. You can add one under ⚙️ on the spending page.`;
+      };
+      $('#ea', el).oninput = $('#encode', el).oninput = $('#enrate', el).oninput = hint;
+      $('#ec', el).onchange = () => { const isNew = $('#ec', el).value === '__new'; $('#enew', el).hidden = !isNew; if (isNew) $('#encode', el).focus(); hint(); };
+      $('#ecat', el).onclick = ev => { const c = ev.target.closest('[data-cat]'); if (!c) return; el.querySelectorAll('#ecat .chip').forEach(x => x.classList.toggle('on', x === c)); };
+      $('#ep', el).onchange = () => {
+        const r = byId[$('#ep', el).value];
+        if (r && !$('#ecat .chip.on', el)) { const k = kindOf(r) === 'food' ? 'food' : 'activity'; el.querySelectorAll('#ecat .chip').forEach(x => x.classList.toggle('on', x.dataset.cat === k)); }
+      };
+      $('#etrip', el) && ($('#etrip', el).onchange = () => {
+        t = trips.find(x => x.id === $('#etrip', el).value);
+        if (!tripCurs(t).some(c => c.code === e.currency)) e.currency = t.lastCur || tripCurs(t)[0]?.code || HOME_CUR;
+        $('#ec', el).innerHTML = curOptions(); $('#enew', el).hidden = true; $('#ed', el).value = defaultExpDate(t); hint();
+      });
+      hint();
+      if (!exp) $('#ea', el).focus();
+      $('#esave', el).onclick = async () => {
+        const amount = parseAmount($('#ea', el).value);
+        if (!(amount > 0)) { toast('Type the amount first'); $('#ea', el).focus(); return; }
+        const c = cur();
+        if ($('#ec', el).value === '__new') {
+          if (!/^[A-Z]{3}$/.test(c)) { toast('Use the 3-letter currency code, like JPY or THB'); $('#encode', el).focus(); return; }
+          const k = parseAmount($('#enrate', el).value);
+          if (c !== HOME_CUR && !tripCurs(t).some(x => x.code === c)) tripCurs(t).push({ code: c, rate: k > 0 ? k : 0 });
+        }
+        const pid = $('#ep', el).value;
+        Object.assign(e, {
+          amount, currency: c, cat: $('#ecat .chip.on', el)?.dataset.cat || 'other', date: $('#ed', el).value || defaultExpDate(t),
+          note: $('#en', el).value.trim(), restaurantId: pid || (byId[e.restaurantId] ? null : e.restaurantId), placeName: pid ? byId[pid].name : (byId[e.restaurantId] ? '' : e.placeName), updated: Date.now(),
+        });
+        t.lastCur = c;
+        // Moving an expense to another trip: take it off the old one.
+        if (exp && trip.id !== t.id) { trip.expenses = tripExps(trip).filter(x => x.id !== e.id); await put('trips', trip); }
+        const list = tripExps(t), i = list.findIndex(x => x.id === e.id);
+        if (i >= 0) list[i] = e; else list.push(e);
+        await put('trips', t); close(); toast(exp ? 'Saved' : `Added ${money(amount, c)}`); render();
+      };
+      if (exp) $('#edel', el).onclick = async () => {
+        if (!confirm('Delete this expense?')) return;
+        trip.expenses = tripExps(trip).filter(x => x.id !== e.id); await put('trips', trip); close(); render();
+      };
+    });
+}
+
+// Currencies used on a trip, their rupee rates, and an optional budget.
+function moneySettings(t) {
+  let curs = tripCurs(t).map(c => ({ ...c }));
+  if (!curs.length) curs.push({ code: '', rate: '' });
+  sheet(`<h2>Currencies and budget</h2>
+    <p class="small muted" style="margin-top:0">Rupees (₹) are always available. Add the money they use on this trip and what 1 unit is worth in rupees. Search Google for “1 JPY to INR” to get today’s rate. Changing a rate updates every total.</p>
+    <div id="curs"></div><datalist id="curl2">${COMMON_CUR.map(c => `<option value="${c}">`).join('')}</datalist>
+    <button class="btn block" id="addcur" style="margin-top:6px">+ Add currency</button>
+    <label class="f">Trip budget in rupees (optional)</label><input id="bud" inputmode="decimal" placeholder="e.g. 150000" value="${t.budget || ''}">
+    <div class="row" style="margin-top:16px"><span class="grow"></span><button class="btn primary" id="msave">Save</button></div>`,
+    (el, close) => {
+      const box = $('#curs', el);
+      const draw = () => {
+        box.innerHTML = curs.map((c, i) => `<div class="stop" data-i="${i}"><input data-k="code" list="curl2" maxlength="3" value="${esc(c.code)}" placeholder="JPY" style="width:84px;text-transform:uppercase">
+          <span class="small muted" style="flex:none">1 =&nbsp;₹</span><input data-k="rate" class="grow" inputmode="decimal" value="${esc(c.rate || '')}" placeholder="0.56">
+          <button class="btn icon" data-del="${i}" aria-label="Remove currency">✕</button></div>`).join('');
+      };
+      draw();
+      box.addEventListener('input', ev => { const i = +ev.target.closest('.stop').dataset.i; curs[i][ev.target.dataset.k] = ev.target.value; });
+      box.addEventListener('click', ev => { const b = ev.target.closest('[data-del]'); if (b) { curs.splice(+b.dataset.del, 1); draw(); } });
+      $('#addcur', el).onclick = () => { curs.push({ code: '', rate: '' }); draw(); box.lastElementChild.querySelector('input').focus(); };
+      $('#msave', el).onclick = async () => {
+        const out = [];
+        for (const c of curs) {
+          const code = String(c.code || '').trim().toUpperCase();
+          if (!code) continue;
+          if (!/^[A-Z]{3}$/.test(code)) { toast(`“${code}” isn’t a 3-letter code like JPY`); return; }
+          if (code === HOME_CUR || out.some(x => x.code === code)) continue;
+          const k = parseAmount(c.rate);
+          out.push({ code, rate: k > 0 ? k : 0 });
+        }
+        const used = new Set(tripExps(t).map(e => e.currency));
+        const dropped = tripCurs(t).filter(c => used.has(c.code) && !out.some(x => x.code === c.code));
+        // Keep a currency that expenses still use, so their totals don't break.
+        for (const c of dropped) out.push(c);
+        t.currencies = out;
+        const b = parseAmount($('#bud', el).value); t.budget = b > 0 ? b : 0;
+        await put('trips', t); close();
+        if (dropped.length) toast(`${dropped.map(c => c.code).join(', ')} kept: some expenses use it`);
+        render();
+      };
+    });
+}
+
+function expensesCSV(t, byId) {
+  const q = v => /[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
+  const rows = [['Date', 'Type', 'What for', 'Restaurant or place', 'Amount', 'Currency', 'Rupees']];
+  for (const e of [...tripExps(t)].sort((a, b) => a.date.localeCompare(b.date) || a.created - b.created)) {
+    const v = inRupees(t, e);
+    rows.push([e.date, expCat(e.cat)[2], e.note, byId[e.restaurantId]?.name || e.placeName || '', e.amount, e.currency, v === null ? '' : Math.round(v * 100) / 100]);
+  }
+  return '﻿' + rows.map(r => r.map(q).join(',')).join('\n');
+}
+
+const moneyState = { cat: '' };
+route(/^#\/trip\/([^/]+)\/money(?:\?(.*))?$/, async (id, qs) => {
+  setTab('trips');
+  const t = await get('trips', id);
+  if (!t) return (location.hash = '#/trips');
+  if (moneyState.trip !== t.id) Object.assign(moneyState, { trip: t.id, cat: '' });
+  const byId = Object.fromEntries((await all('restaurants')).map(r => [r.id, r]));
+  setHeader('Spending', { back: true, actions: `<button class="btn icon" id="mset" aria-label="Currencies and budget">⚙️</button>` });
+  $('#mset').onclick = () => moneySettings(t);
+  const exps = tripExps(t), all_ = sumUp(t, exps);
+  const dayNo = Object.fromEntries((t.days || []).map((d, i) => [d.date, i + 1]));
+  const noCur = !tripCurs(t).length;
+  const setupCard = noCur ? `<div class="card"><b>Which money do they use there?</b><p class="small muted" style="margin:4px 0 8px">Add the local currency and its rate in rupees, so every total also shows in ₹.</p><button class="btn primary" id="msetup">Set currency</button></div>` : '';
+  if (!exps.length) {
+    app.innerHTML = `<p class="muted small" style="margin-top:0">${esc(t.name)}</p>${setupCard}
+      <div class="empty"><div class="big">💰</div><p><b>No spending yet</b><br>Tap + to note what you spend: meals, taxis, tickets, hotels, shopping. Linking a restaurant or place is optional.</p></div>`;
+  } else {
+    const spentDays = new Set(exps.map(e => e.date)).size;
+    const cats = EXP_CATS.map(c => ({ c, list: exps.filter(e => expCat(e.cat) === c) })).filter(x => x.list.length).map(x => ({ ...x, s: sumUp(t, x.list) }));
+    const maxCat = Math.max(...cats.map(x => x.s.inr), 1);
+    const shown = moneyState.cat ? exps.filter(e => expCat(e.cat)[0] === moneyState.cat) : exps;
+    const dates = [...new Set(shown.map(e => e.date))].sort().reverse();
+    const budget = t.budget > 0 ? t.budget : 0, pct = budget ? Math.min(100, all_.inr / budget * 100) : 0;
+    const dayLabel = d => dayNo[d] ? `Day ${dayNo[d]} · ${fmtDate(d)}` : fmtDate(d, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }) + (t.start && d < t.start ? ' · before the trip' : t.end && d > t.end ? ' · after the trip' : '');
+    app.innerHTML = `<p class="muted small" style="margin-top:0">${esc(t.name)}</p>
+      <div class="card">
+        <div class="small muted">Spent so far</div>
+        <div class="amt">${all_.noRate.length && !all_.inr ? esc(curLine(all_)) : money(all_.inr, HOME_CUR)}</div>
+        ${Object.keys(all_.byCur).length > 1 || !all_.byCur[HOME_CUR] ? `<div class="small muted">${esc(curLine(all_))}</div>` : ''}
+        ${budget ? `<div class="bar ${all_.inr > budget ? 'over' : ''}" style="margin-top:10px"><span style="width:${pct}%"></span></div>
+          <div class="small" style="margin-top:4px">${all_.inr > budget ? `<b style="color:var(--danger)">${money(all_.inr - budget, HOME_CUR)} over</b> the ${money(budget, HOME_CUR)} budget` : `${money(budget - all_.inr, HOME_CUR)} left of ${money(budget, HOME_CUR)}`}</div>` : ''}
+        <div class="small muted" style="margin-top:6px">${exps.length} expense${exps.length === 1 ? '' : 's'} on ${spentDays} day${spentDays === 1 ? '' : 's'}${all_.inr && spentDays > 1 ? ` · about ${money(Math.round(all_.inr / spentDays), HOME_CUR)} a day` : ''}</div>
+      </div>
+      ${all_.noRate.length ? `<div class="card small">⚠️ No rupee rate for ${esc(all_.noRate.join(', '))}, so ${all_.noRate.length === 1 ? 'it isn’t' : 'they aren’t'} in the ₹ totals. <a class="link" href="#" id="mrate">Add the rate</a></div>` : ''}
+      ${setupCard}
+      <h2>By type</h2>
+      <div class="card" id="mcats">${cats.map(({ c: [k, ic, l], s }) => `<button class="catrow ${moneyState.cat === k ? 'on' : ''}" data-cat="${k}">
+        <span>${ic}</span><span class="grow"><span class="row"><span class="grow">${l}</span><b>${s.noRate.length && !s.inr ? esc(curLine(s)) : money(s.inr, HOME_CUR)}</b></span>
+        <span class="bar"><span style="width:${s.inr / maxCat * 100}%"></span></span></span></button>`).join('')}
+        ${moneyState.cat ? `<p class="small" style="margin:8px 0 0">Showing only ${expCat(moneyState.cat)[2].toLowerCase()} · <a class="link" href="#" id="mall">Show all</a></p>` : '<p class="small muted" style="margin:8px 0 0">Tap a type to see only those.</p>'}</div>
+      <h2>By day</h2>
+      <div id="mdays">${dates.map(d => {
+        const list = shown.filter(e => e.date === d).sort((a, b) => b.created - a.created);
+        return `<div class="stophead" id="m-${d}"><span style="font-size:16px">${esc(dayLabel(d))}</span><span class="small">${esc(totalText(t, list))}</span></div>
+        <div class="card" style="padding:4px 14px"><ul class="list">${list.map(e => {
+          const [, ic, l] = expCat(e.cat), r = byId[e.restaurantId], v = inRupees(t, e);
+          const pname = r ? r.name : e.placeName;
+          return `<li data-exp="${esc(e.id)}" style="cursor:pointer;align-items:center"><span style="font-size:22px">${ic}</span>
+            <div class="grow"><b>${esc(e.note || pname || l)}</b><div class="small muted">${esc(l)}${pname && e.note ? ' · 📍 ' + esc(pname) : ''}</div></div>
+            <div style="text-align:right;flex:none"><b>${money(e.amount, e.currency)}</b>${e.currency !== HOME_CUR && v !== null ? `<div class="small muted">≈ ${money(Math.round(v), HOME_CUR)}</div>` : ''}</div></li>`;
+        }).join('')}</ul></div>`;
+      }).join('')}</div>
+      <p style="margin-top:18px"><button class="btn block" id="mcsv">⬇️ Save as spreadsheet (CSV)</button></p>`;
+    $('#mcats').onclick = ev => { const b = ev.target.closest('[data-cat]'); if (!b) return; moneyState.cat = moneyState.cat === b.dataset.cat ? '' : b.dataset.cat; render(); };
+    $('#mall') && ($('#mall').onclick = ev => { ev.preventDefault(); moneyState.cat = ''; render(); });
+    $('#mrate') && ($('#mrate').onclick = ev => { ev.preventDefault(); moneySettings(t); });
+    $('#mdays').onclick = ev => { const li = ev.target.closest('[data-exp]'); if (li) editExpense(t, exps.find(e => e.id === li.dataset.exp)); };
+    $('#mcsv').onclick = () => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([expensesCSV(t, byId)], { type: 'text/csv' }));
+      a.download = `${t.name.replace(/[^\w\- ]+/g, '').trim() || 'trip'} spending.csv`; a.click();
+    };
+    const jump = new URLSearchParams(qs || '').get('d');
+    if (jump) document.getElementById('m-' + jump)?.scrollIntoView();
+  }
+  $('#msetup') && ($('#msetup').onclick = () => moneySettings(t));
+  fab(() => editExpense(t, null, { date: new URLSearchParams(qs || '').get('d') || undefined }));
+});
 
 // ======================================================================
 // RESTAURANTS AND PLACES
@@ -709,6 +954,7 @@ route(/^#\/r\/([^/]+)$/, async id => {
   const onDays = [];
   const fr = fronts(r);
   for (const t of trips) (t.days || []).forEach((d, i) => { if (d.items.some(it => it.restaurantId === r.id)) onDays.push({ t, d, i }); });
+  const spentHere = trips.flatMap(t => tripExps(t).filter(e => e.restaurantId === r.id).map(e => ({ t, e }))).sort((a, b) => b.e.date.localeCompare(a.e.date));
 
   app.innerHTML = `
     ${fr.length ? sliderHTML(fr, { id: 'hero', cls: 'front' }) : `<button class="btn block" id="addfront" style="padding:28px">${K.frontPrompt}</button>`}
@@ -744,6 +990,8 @@ route(/^#\/r\/([^/]+)$/, async id => {
     <h2>Nearby</h2>
     <div class="card" id="nearby"></div>
     ${onDays.length ? `<h2>In your itinerary</h2><div class="card">${onDays.map(({ t, d, i }) => `<div><a class="link" href="#/trip/${t.id}">${esc(t.name)}: Day ${i + 1}, ${fmtDate(d.date)}</a></div>`).join('')}</div>` : ''}
+    ${trips.length ? `<h2>Spending here</h2><div class="card">${spentHere.length ? `<ul class="list">${spentHere.map(({ t, e }) => `<li><span>${expCat(e.cat)[1]}</span><a class="link grow" href="#/trip/${esc(t.id)}/money?d=${e.date}">${esc(e.note || expCat(e.cat)[2])}<div class="small muted">${fmtDate(e.date)} · ${esc(t.name)}</div></a><b>${money(e.amount, e.currency)}</b></li>`).join('')}</ul>` : '<span class="muted small">Nothing noted here yet.</span>'}
+      <button class="btn block" id="addexp" style="margin-top:8px">💰 Add expense here</button></div>` : ''}
   `;
   hydrateImgs();
 
@@ -763,6 +1011,13 @@ route(/^#\/r\/([^/]+)$/, async id => {
     };
   }
   $('#visit').onclick = async () => { r.visited = !r.visited; await save(); render(); };
+  // Add expense: pick the trip happening today, else the latest trip that goes to this city, else the newest trip.
+  $('#addexp') && ($('#addexp').onclick = () => {
+    const today = todayISO(), byStart = [...trips].sort((a, b) => (b.start || '').localeCompare(a.start || ''));
+    const city = (r.city || '').toLowerCase();
+    const t = byStart.find(x => x.start <= today && today <= x.end) || byStart.find(x => tripStops(x).some(s => s.city.toLowerCase() === city)) || byStart[0];
+    editExpense(t, null, { placeId: r.id, trips: byStart });
+  });
   $('#sp') && ($('#sp').onclick = async e => { const b = e.target.closest('[data-n]'); if (!b) return; const n = +b.dataset.n; r.rating = r.rating === n ? 0 : n; await save(); render(); });
   $('#ord') && ($('#ord').onchange = async e => { const i = +e.target.dataset.i; r.toOrder[i].done = e.target.checked; await save(); e.target.nextElementSibling.classList.toggle('done', e.target.checked); });
   const addFood = async cam => { const f = await pickFiles(!cam, cam); if (!f.length) return; toast('Saving photos…'); r.foodPhotoIds = [...(r.foodPhotoIds || []), ...(await savePhotos(f))]; await save(); render(); };
@@ -947,6 +1202,8 @@ async function itemForm(kind, existing, params = new URLSearchParams()) {
     for (const t of await all('trips')) {
       let changed = false;
       for (const d of t.days || []) { const n = d.items.length; d.items = d.items.filter(i => i.restaurantId !== r.id); changed ||= n !== d.items.length; }
+      // Spending is kept; it just remembers the name instead of linking.
+      for (const e of t.expenses || []) if (e.restaurantId === r.id) { e.restaurantId = null; e.placeName = r.name; changed = true; }
       if (changed) await put('trips', t);
     }
     await del('restaurants', r.id);
@@ -1126,7 +1383,7 @@ route(/^#\/settings$/, async () => {
     <div class="card"><b>Restore</b><p class="small muted">Load a backup file. Matching items are updated; nothing else is deleted.</p>
       <button class="btn block" id="imp">⬆️ Restore from file</button></div>
     <div class="card"><b>Install on your phone</b><p class="small muted">In Chrome, tap ⋮ then "Add to Home screen" (or "Install app"). After that, open Wayfare from its icon; it works with no internet. Once installed, you can tap Share on any place in Google Maps and choose Wayfare to save it.</p></div>
-    <p class="small muted" style="text-align:center">Wayfare v0.15 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
+    <p class="small muted" style="text-align:center">Wayfare v0.16 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
   $('#upd').onclick = async e => {
     e.preventDefault();
     if (!window.swReg) { toast('Updates aren’t available here'); return; }

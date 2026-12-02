@@ -6,6 +6,7 @@ A personal travel planner that lives on your Android phone and works offline.
 - **Restaurants**: a photo of the front, must-try dishes, your order list, food photos, tags, rating, visited.
 - **Search and sort** by name, dish, city, cuisine, trip, rating.
 - **Share from Google Maps** straight into a new restaurant.
+- **Spending**: note any expense for a trip (date, amount, currency, type, what for), optionally linked to a saved restaurant or place. Daily and trip totals in local money and rupees, a budget bar and a CSV export.
 - **Backup** everything (photos included) to one file.
 
 All your data is stored only on your phone. This repository holds just the app's code.
@@ -18,3 +19,5 @@ All your data is stored only on your phone. This repository holds just the app's
 After changing files, bump `VERSION` in `sw.js` so phones pick up the new version.
 
 ![Restaurant page](screenshots/detail.png)
+
+![Spending page](screenshots/spending.png)
