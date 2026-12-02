@@ -116,6 +116,39 @@ function pickFiles(multiple, capture) {
     i.onchange = () => res([...i.files]); i.click();
   });
 }
+// Front (main) photos: a list, first one is the cover. frontPhotoId is kept as a copy of the cover so
+// lists, the map and older backups keep working.
+const fronts = r => Array.isArray(r.frontPhotoIds) ? r.frontPhotoIds : r.frontPhotoId ? [r.frontPhotoId] : [];
+function setFronts(r, ids) { r.frontPhotoIds = ids; r.frontPhotoId = ids[0] || null; }
+// One-time upgrade of items saved before several front photos were possible (also runs after a restore).
+async function migrateFronts() {
+  for (const r of await all('restaurants')) if (!Array.isArray(r.frontPhotoIds)) { setFronts(r, fronts(r)); await put('restaurants', r); }
+}
+// Swipeable row of photos (scroll-snap). Returns HTML; call wireSlider on the element afterwards.
+function sliderHTML(ids, { id = '', cls = '', start = 0 } = {}) {
+  return `<div class="slider ${cls}" ${id ? `id="${id}"` : ''} data-start="${start}">
+    <div class="track">${ids.map((p, i) => `<div class="slide"><img data-pid="${esc(p)}" data-i="${i}" alt="Photo ${i + 1} of ${ids.length}"></div>`).join('')}</div>
+    ${ids.length > 1 ? `<button class="nav prev" aria-label="Previous photo">‹</button><button class="nav next" aria-label="Next photo">›</button>
+    <div class="count">1 / ${ids.length}</div><div class="dots">${ids.map((_, i) => `<span class="${i ? '' : 'on'}"></span>`).join('')}</div>` : ''}
+  </div>`;
+}
+function wireSlider(el, onIndex) {
+  const tr = $('.track', el), n = tr.children.length;
+  let cur = -1;
+  const show = i => {
+    if (i === cur) return; cur = i;
+    if ($('.count', el)) $('.count', el).textContent = `${i + 1} / ${n}`;
+    el.querySelectorAll('.dots span').forEach((d, k) => d.classList.toggle('on', k === i));
+    onIndex && onIndex(i);
+  };
+  const go = i => tr.scrollTo({ left: Math.max(0, Math.min(n - 1, i)) * tr.clientWidth, behavior: 'smooth' });
+  tr.addEventListener('scroll', () => show(Math.round(tr.scrollLeft / (tr.clientWidth || 1))), { passive: true });
+  $('.prev', el) && ($('.prev', el).onclick = e => { e.stopPropagation(); go(cur - 1); });
+  $('.next', el) && ($('.next', el).onclick = e => { e.stopPropagation(); go(cur + 1); });
+  const start = +el.dataset.start || 0;
+  requestAnimationFrame(() => { tr.scrollLeft = start * tr.clientWidth; show(start); });
+  return { index: () => cur, go };
+}
 
 
 // ---------- locations ----------
@@ -237,10 +270,13 @@ function sheet(html, onMount) {
   onMount && onMount(bg.firstElementChild, close);
   return close;
 }
-function viewer(pid, caption) {
+// Full-screen photo viewer. Swipe left and right through all the photos; tap or ✕ to close.
+function viewer(ids, start = 0, caption = '') {
+  if (!Array.isArray(ids)) ids = [ids];
   const v = document.createElement('div'); v.className = 'viewer';
-  v.innerHTML = `<img data-pid="${esc(pid)}" alt=""><div class="cap">${esc(caption || '')}</div>`;
-  v.onclick = () => v.remove(); document.body.append(v); hydrateImgs(v);
+  v.innerHTML = `${sliderHTML(ids, { start })}<button class="close" aria-label="Close">✕</button><div class="cap">${esc(caption || '')}</div>`;
+  v.onclick = e => { if (!e.target.closest('.nav')) v.remove(); };
+  document.body.append(v); hydrateImgs(v); wireSlider($('.slider', v));
 }
 
 // ---------- router ----------
@@ -483,7 +519,7 @@ const KINDS = {
     tab: 'food', list: '#/food', newHash: '#/r-new', title: 'Restaurants', one: 'restaurant', icon: '🍽️',
     chips: MEALS, field: 'meals', chipsLabel: 'Meal', anyChip: 'Any meal',
     namePh: 'Ichiran Shibuya', addrPh: 'Near Shibuya station, B1 floor', notesPh: 'Opening hours, queue tips, cash only…', tagsPh: 'late night, vegetarian, needs booking',
-    frontBtn: '📷 Front of restaurant', frontPrompt: '📷 Add a photo of the front, so you can spot it on the street', changeFront: 'Change front photo',
+    frontBtn: '📷 Front of restaurant', frontPrompt: '📷 Add photos of the front, so you can spot it on the street', addFront: '＋ Add front photos',
     galleryTitle: 'Food photos', galleryBtn: '🖼️ Food photos', galleryTip: 'Tip: screenshot dishes from Google Maps reviews or Instagram, then add them here.',
     listA: 'Must try', listAForm: 'Must-try dishes (what people recommend)', listAEmpty: 'Nothing yet. Tap ✏️ to add what people recommend.', itemPh: 'Add a dish',
     listB: 'My order', listBForm: 'What I want to order', listBEmpty: 'Nothing yet. Tap ✏️ to plan your order.', listBTip: 'Tick dishes off as you order them.',
@@ -493,7 +529,7 @@ const KINDS = {
     tab: 'places', list: '#/places', newHash: '#/p-new', title: 'Places', one: 'place', icon: '📍',
     chips: CATS, field: 'cats', chipsLabel: 'Type of place', anyChip: 'Any type',
     namePh: 'Wat Arun', addrPh: 'Near Tha Tien pier', notesPh: 'Opening hours, tickets, dress code, best time to go…', tagsPh: 'sunset, free entry, rainy day',
-    frontBtn: '📷 Main photo', frontPrompt: '📷 Add a photo so you can recognise it when you get there', changeFront: 'Change main photo',
+    frontBtn: '📷 Main photo', frontPrompt: '📷 Add photos so you can recognise it when you get there', addFront: '＋ Add main photos',
     galleryTitle: 'Photos', galleryBtn: '🖼️ More photos', galleryTip: 'Tip: save screenshots from Google Maps or Instagram, then add them here.',
     listA: 'Highlights', listAForm: "Highlights (what not to miss)", listAEmpty: 'Nothing yet. Tap ✏️ to add what not to miss.', itemPh: 'Add something',
     listB: 'My to-do list', listBForm: 'Things I want to do or buy here', listBEmpty: 'Nothing yet. Tap ✏️ to add things to do or buy.', listBTip: 'Tick things off as you go.',
@@ -671,10 +707,13 @@ route(/^#\/r\/([^/]+)$/, async id => {
   const maps = mapsHref(r);
   const trips = await all('trips');
   const onDays = [];
+  const fr = fronts(r);
   for (const t of trips) (t.days || []).forEach((d, i) => { if (d.items.some(it => it.restaurantId === r.id)) onDays.push({ t, d, i }); });
 
   app.innerHTML = `
-    ${r.frontPhotoId ? `<img class="hero" data-pid="${r.frontPhotoId}" alt="" id="hero">` : `<button class="btn block" id="addfront" style="padding:28px">${K.frontPrompt}</button>`}
+    ${fr.length ? sliderHTML(fr, { id: 'hero', cls: 'front' }) : `<button class="btn block" id="addfront" style="padding:28px">${K.frontPrompt}</button>`}
+    ${fr.length ? `<div class="row small" style="margin-top:6px;gap:6px"><button class="btn" id="morefront">${K.addFront}</button><span class="grow"></span>
+      ${fr.length > 1 ? '<button class="btn" id="coverfront" hidden>★ Make cover</button>' : ''}<button class="btn" id="delfront" aria-label="Remove this photo">🗑️</button></div>` : ''}
     <div style="margin-top:12px">
       <div class="small muted">${esc([r.cuisine, r.city].filter(Boolean).join(' · '))} ${priceText(r)}</div>
       ${r.address ? `<div class="small">${esc(r.address)}</div>` : ''}
@@ -704,22 +743,31 @@ route(/^#\/r\/([^/]+)$/, async id => {
     <h2>Nearby</h2>
     <div class="card" id="nearby"></div>
     ${onDays.length ? `<h2>In your itinerary</h2><div class="card">${onDays.map(({ t, d, i }) => `<div><a class="link" href="#/trip/${t.id}">${esc(t.name)}: Day ${i + 1}, ${fmtDate(d.date)}</a></div>`).join('')}</div>` : ''}
-    ${r.frontPhotoId ? `<p style="margin-top:16px"><button class="btn" id="changefront">${K.changeFront}</button></p>` : ''}
   `;
   hydrateImgs();
 
   const save = async () => { r.updated = Date.now(); await put('restaurants', r); };
-  const addFront = async () => { const f = await pickFiles(false); if (!f.length) return; const [pid] = await savePhotos(f, 'Front'); if (r.frontPhotoId) await del('photos', r.frontPhotoId); r.frontPhotoId = pid; await save(); render(); };
+  // Front photos: add several, swipe through them, make one the cover (shown in lists and on the map), or remove one.
+  const addFront = async () => { const f = await pickFiles(true); if (!f.length) return; toast('Saving photos…'); setFronts(r, [...fr, ...(await savePhotos(f, 'Front'))]); await save(); render(); };
   $('#addfront') && ($('#addfront').onclick = addFront);
-  $('#changefront') && ($('#changefront').onclick = addFront);
-  $('#hero') && ($('#hero').onclick = () => viewer(r.frontPhotoId, r.name));
+  $('#morefront') && ($('#morefront').onclick = addFront);
+  if (fr.length) {
+    const sl = wireSlider($('#hero'), i => { $('#coverfront') && ($('#coverfront').hidden = i === 0); });
+    $('#hero .track').onclick = e => { const im = e.target.closest('img[data-i]'); if (im) viewer(fr, +im.dataset.i, r.name); };
+    $('#coverfront') && ($('#coverfront').onclick = async () => { const i = sl.index(); setFronts(r, [fr[i], ...fr.filter((_, k) => k !== i)]); await save(); toast('Cover photo changed'); render(); });
+    $('#delfront').onclick = async () => {
+      const i = sl.index();
+      if (!confirm('Remove this photo?')) return;
+      await del('photos', fr[i]); setFronts(r, fr.filter((_, k) => k !== i)); await save(); render();
+    };
+  }
   $('#visit').onclick = async () => { r.visited = !r.visited; await save(); render(); };
   $('#sp') && ($('#sp').onclick = async e => { const b = e.target.closest('[data-n]'); if (!b) return; const n = +b.dataset.n; r.rating = r.rating === n ? 0 : n; await save(); render(); });
   $('#ord') && ($('#ord').onchange = async e => { const i = +e.target.dataset.i; r.toOrder[i].done = e.target.checked; await save(); e.target.nextElementSibling.classList.toggle('done', e.target.checked); });
   const addFood = async cam => { const f = await pickFiles(!cam, cam); if (!f.length) return; toast('Saving photos…'); r.foodPhotoIds = [...(r.foodPhotoIds || []), ...(await savePhotos(f))]; await save(); render(); };
   $('#addfood').onclick = () => addFood(false);
   $('#snapfood').onclick = () => addFood(true);
-  $('#gal').onclick = e => { const v = e.target.closest('[data-view]'); if (v) viewer(v.dataset.view); };
+  $('#gal').onclick = e => { const v = e.target.closest('[data-view]'); if (v) viewer(r.foodPhotoIds, r.foodPhotoIds.indexOf(v.dataset.view)); };
 
   // Nearby: closest restaurants (and places) to this one, by straight-line distance,
   // with filters for type (meal / kind of place), cuisine and how far away.
@@ -806,13 +854,13 @@ async function itemForm(kind, existing, params = new URLSearchParams()) {
   const K = KINDS[kind];
   setTab(K.tab);
   const shared = params.get('share') ? parseShare(params) : {};
-  const r = existing || { id: uid(), kind: kind === 'place' ? 'place' : undefined, name: shared.name || '', city: params.get('city') || '', [K.field]: [], cuisine: '', address: '', mapsUrl: shared.mapsUrl || '', mustTry: [], toOrder: [], tags: [], notes: '', price: 0, rating: 0, visited: false, frontPhotoId: null, foodPhotoIds: [], created: Date.now() };
+  const r = existing || { id: uid(), kind: kind === 'place' ? 'place' : undefined, name: shared.name || '', city: params.get('city') || '', [K.field]: [], cuisine: '', address: '', mapsUrl: shared.mapsUrl || '', mustTry: [], toOrder: [], tags: [], notes: '', price: 0, rating: 0, visited: false, frontPhotoId: null, frontPhotoIds: [], foodPhotoIds: [], created: Date.now() };
   setHeader(existing ? `Edit ${K.one}` : `New ${K.one}`, { back: true });
   const all_ = ofKind(await all('restaurants'), 'food');
   const co = await cityOptions(r.city);
   const curCity = co.canonical(r.city);
   const cuisines = [...new Set(all_.map(x => x.cuisine).filter(Boolean))];
-  let pendingFront = null, pendingFood = [];
+  let pendingFront = [], pendingFood = [];
   const otherKind = kind === 'food' ? 'place' : 'food';
 
   app.innerHTML = `
@@ -862,8 +910,8 @@ async function itemForm(kind, existing, params = new URLSearchParams()) {
   $('#c').onchange = e => { const isNew = e.target.value === '__new'; $('#cnew').hidden = !isNew; if (isNew) $('#cnew').focus(); };
   $('#kchips').onclick = e => { const c = e.target.closest('[data-chip]'); if (c) c.classList.toggle('on'); };
   if (!existing) {
-    const info = () => { $('#pinfo').textContent = [pendingFront ? 'Main photo added' : '', pendingFood.length ? pendingFood.length + ' photo(s) added' : ''].filter(Boolean).join(' · '); };
-    $('#pf').onclick = async () => { const f = await pickFiles(false); if (f.length) { pendingFront = f[0]; info(); } };
+    const info = () => { $('#pinfo').textContent = [pendingFront.length ? (pendingFront.length > 1 ? pendingFront.length + ' main photos added' : 'Main photo added') : '', pendingFood.length ? pendingFood.length + ' photo(s) added' : ''].filter(Boolean).join(' · '); };
+    $('#pf').onclick = async () => { const f = await pickFiles(true); pendingFront.push(...f); info(); };
     $('#pfd').onclick = async () => { const f = await pickFiles(true); pendingFood.push(...f); info(); };
     if (!$('#n').value) $('#n').focus();
   }
@@ -880,7 +928,7 @@ async function itemForm(kind, existing, params = new URLSearchParams()) {
     });
     if (kind === 'place') r.kind = 'place'; else delete r.kind;
     $('#save').disabled = true;
-    if (pendingFront) r.frontPhotoId = (await savePhotos([pendingFront], 'Front'))[0];
+    if (pendingFront.length) setFronts(r, [...fronts(r), ...(await savePhotos(pendingFront, 'Front'))]);
     if (pendingFood.length) r.foodPhotoIds = [...r.foodPhotoIds, ...(await savePhotos(pendingFood))];
     await put('restaurants', r);
     const tripId = params.get('trip'), dayId = params.get('day');
@@ -894,7 +942,7 @@ async function itemForm(kind, existing, params = new URLSearchParams()) {
   };
   if (existing) $('#del').onclick = async () => {
     if (!confirm(`Delete ${r.name} and its photos?`)) return;
-    for (const p of [r.frontPhotoId, ...(r.foodPhotoIds || [])]) if (p) await del('photos', p);
+    for (const p of new Set([...fronts(r), r.frontPhotoId, ...(r.foodPhotoIds || [])])) if (p) await del('photos', p);
     for (const t of await all('trips')) {
       let changed = false;
       for (const d of t.days || []) { const n = d.items.length; d.items = d.items.filter(i => i.restaurantId !== r.id); changed ||= n !== d.items.length; }
@@ -1059,7 +1107,7 @@ route(/^#\/settings$/, async () => {
     <div class="card"><b>Restore</b><p class="small muted">Load a backup file. Matching items are updated; nothing else is deleted.</p>
       <button class="btn block" id="imp">⬆️ Restore from file</button></div>
     <div class="card"><b>Install on your phone</b><p class="small muted">In Chrome, tap ⋮ then "Add to Home screen" (or "Install app"). After that, open Wayfare from its icon; it works with no internet. Once installed, you can tap Share on any place in Google Maps and choose Wayfare to save it.</p></div>
-    <p class="small muted" style="text-align:center">Wayfare v0.13 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
+    <p class="small muted" style="text-align:center">Wayfare v0.14 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
   $('#upd').onclick = async e => {
     e.preventDefault();
     if (!window.swReg) { toast('Updates aren’t available here'); return; }
@@ -1094,6 +1142,7 @@ route(/^#\/settings$/, async () => {
         for (const p of data.photos || []) await put('photos', { id: p.id, caption: p.caption, created: p.created, blob: await dataURLToBlob(p.data) });
         for (const r of data.restaurants || []) await put('restaurants', r);
         for (const t of data.trips || []) await put('trips', t);
+        await migrateFronts();
         toast(`Restored ${data.restaurants?.length || 0} restaurants and places, ${data.trips?.length || 0} trips`); render();
       } catch (e) { toast('Could not read that file: ' + e.message); }
     };
@@ -1113,4 +1162,4 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   // When a new version is installed, reload once so it shows straight away.
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !document.querySelector('.sheet-bg')) location.reload(); });
 }
-render();
+migrateFronts().catch(() => {}).then(render);
