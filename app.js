@@ -721,27 +721,56 @@ route(/^#\/r\/([^/]+)$/, async id => {
   $('#snapfood').onclick = () => addFood(true);
   $('#gal').onclick = e => { const v = e.target.closest('[data-view]'); if (v) viewer(v.dataset.view); };
 
-  // Nearby: closest restaurants (and places) to this one, by straight-line distance.
+  // Nearby: closest restaurants (and places) to this one, by straight-line distance,
+  // with filters for type (meal / kind of place), cuisine and how far away.
   const everything = (await all('restaurants')).filter(x => x.id !== r.id);
   let nearKind = kindOf(r) === 'place' ? 'food' : 'place';
+  const NEAR_DIST = [[0, 'Any distance'], [0.5, '500 m'], [1, '1 km'], [2, '2 km'], [5, '5 km']];
+  const nf = { food: { chip: '', cuisine: '' }, place: { chip: '', cuisine: '' }, maxKm: 0 };
+  try { const sv = JSON.parse(localStorage.getItem('nearFilters') || '{}'); Object.assign(nf.food, sv.food); Object.assign(nf.place, sv.place); nf.maxKm = +sv.maxKm || 0; } catch {}
+  const saveNf = () => { try { localStorage.setItem('nearFilters', JSON.stringify(nf)); } catch {} };
+  let showAll = false;
   const drawNearby = () => {
     const box = $('#nearby');
     if (!hasLoc(r)) { box.innerHTML = '<div id="locblk"></div>'; locationBlock($('#locblk'), r, () => [r.name, r.city].filter(Boolean).join(', '), async () => { await save(); drawNearby(); }); return; }
+    const K = KINDS[nearKind], f = nf[nearKind];
     const cands = ofKind(everything, nearKind);
     const withLoc = cands.filter(hasLoc).map(x => ({ x, km: distKm(r, x) })).sort((a, b) => a.km - b.km);
-    const shown = withLoc.slice(0, 8), missing = cands.length - withLoc.length;
-    box.innerHTML = `<div class="chips" id="nk" style="margin-bottom:6px">
+    // Only offer types and cuisines that some nearby spot actually has (plus whatever is already picked).
+    const types = K.chips.filter(([k]) => k === f.chip || withLoc.some(({ x }) => (x[K.field] || []).includes(k)));
+    const cuisines = nearKind === 'food' ? [...new Set(withLoc.map(({ x }) => x.cuisine).filter(Boolean).concat(f.cuisine ? [f.cuisine] : []))].sort() : [];
+    if (nearKind !== 'food') f.cuisine = '';
+    const matches = withLoc.filter(({ x, km }) => (!f.chip || (x[K.field] || []).includes(f.chip)) && (!f.cuisine || x.cuisine === f.cuisine) && (!nf.maxKm || km <= nf.maxKm));
+    const filtering = !!(f.chip || f.cuisine || nf.maxKm);
+    const shown = showAll ? matches : matches.slice(0, 8), missing = cands.length - withLoc.length;
+    const chipRow = (id, attr, items, cur) => `<div class="chips" id="${id}">${items.map(([v, l]) => `<button class="chip ${String(cur) === String(v) ? 'on' : ''}" data-${attr}="${esc(String(v))}">${l}</button>`).join('')}</div>`;
+    box.innerHTML = `<div class="chips" id="nk">
         <button class="chip ${nearKind === 'food' ? 'on' : ''}" data-nk="food">🍽️ Restaurants</button><button class="chip ${nearKind === 'place' ? 'on' : ''}" data-nk="place">📍 Places</button></div>
+      ${withLoc.length ? `${types.length ? chipRow('ntype', 'nt', [['', K.anyChip], ...types.map(([k, ic, l]) => [k, `${ic} ${l}`])], f.chip) : ''}
+      ${cuisines.length ? chipRow('ncui', 'nc', [['', 'Any cuisine'], ...cuisines.map(c => [c, esc(c)])], f.cuisine) : ''}
+      ${chipRow('ndist', 'nd', NEAR_DIST.map(([v, l]) => [v, v ? `📏 Within ${l}` : `📏 ${l}`]), nf.maxKm)}
+      <div class="small muted" style="margin:4px 0 2px">${filtering ? `${matches.length} of ${withLoc.length} match · <a class="link" href="#" id="nclear">Clear filters</a>` : `Closest first`}</div>` : ''}
       ${shown.length ? `<ul class="list">${shown.map(({ x, km }) => `<li style="align-items:center"><a class="rcard grow" href="#/r/${x.id}" style="align-items:center">
           ${x.frontPhotoId ? `<img class="thumb" style="width:52px;height:52px" data-pid="${x.frontPhotoId}" alt="">` : `<div class="thumb ph" style="width:52px;height:52px;font-size:22px">${chipIcon(x)}</div>`}
-          <div class="grow"><b>${esc(x.name)}</b> ${x.visited ? '✅' : ''}<div class="small muted">${fmtDist(km)}</div><div>${chipTags(x)}</div></div></a>
-          <a class="btn icon" style="flex:none;font-size:14px" href="${esc(routeHref(r, x, km <= 2 ? 'walking' : ''))}" target="_blank" rel="noopener" aria-label="Route from ${esc(r.name)} to ${esc(x.name)}">↪️ Route</a></li>`).join('')}</ul>`
-        : `<p class="small muted">No ${KINDS[nearKind].title.toLowerCase()} with a location yet.</p>`}
-      ${missing ? `<p class="small muted" style="margin:8px 0 0">${missing} other ${missing === 1 ? KINDS[nearKind].one : KINDS[nearKind].title.toLowerCase()} ${missing === 1 ? 'has' : 'have'} no location yet, so ${missing === 1 ? 'it isn’t' : 'they aren’t'} included.</p>` : ''}
+          <div class="grow"><b>${esc(x.name)}</b> ${x.visited ? '✅' : ''}<div class="small muted">${esc([fmtDist(km), x.cuisine].filter(Boolean).join(' · '))}</div><div>${chipTags(x)}</div></div></a>
+          <a class="btn icon" style="flex:none;font-size:14px" href="${esc(routeHref(r, x, km <= 2 ? 'walking' : ''))}" target="_blank" rel="noopener" aria-label="Route from ${esc(r.name)} to ${esc(x.name)}">↪️ Route</a></li>`).join('')}</ul>
+          ${matches.length > shown.length ? `<p style="margin:8px 0 0"><button class="btn" id="nmore">Show all ${matches.length}</button></p>` : ''}`
+        : withLoc.length ? `<p class="small muted">Nothing nearby matches these filters. Try a wider distance or another type.</p>`
+        : `<p class="small muted">No ${K.title.toLowerCase()} with a location yet.</p>`}
+      ${missing ? `<p class="small muted" style="margin:8px 0 0">${missing} other ${missing === 1 ? K.one : K.title.toLowerCase()} ${missing === 1 ? 'has' : 'have'} no location yet, so ${missing === 1 ? 'it isn’t' : 'they aren’t'} included.</p>` : ''}
       <p class="small muted" style="margin:8px 0 0">↪️ Route shows the way from ${esc(r.name)} to that spot.</p>
       <p class="small muted" style="margin:8px 0 0">📍 This ${KINDS[kindOf(r)].one}’s location: ${esc({ link: 'from the Maps link', gps: 'from your phone’s GPS', lookup: 'looked up by name', typed: 'pasted coordinates' }[r.locSrc] || 'saved')}. Change it with ✏️.</p>`;
     hydrateImgs(box);
-    $('#nk').onclick = e => { const c = e.target.closest('[data-nk]'); if (c) { nearKind = c.dataset.nk; drawNearby(); } };
+    // Keep each row's picked chip in view (rows scroll sideways on a phone).
+    box.querySelectorAll('.chips').forEach(row => { const on = row.querySelector('.chip.on'); row.scrollLeft = on ? on.offsetLeft - row.offsetLeft - 16 : 0; });
+    const pick = (sel, attr, set) => { const el = $(sel); if (el) el.onclick = e => { const c = e.target.closest(`[data-${attr}]`); if (c) { set(c.dataset[attr]); showAll = false; saveNf(); drawNearby(); } }; };
+    pick('#nk', 'nk', v => { nearKind = v; });
+    pick('#ntype', 'nt', v => { f.chip = v; });
+    pick('#ncui', 'nc', v => { f.cuisine = v; });
+    pick('#ndist', 'nd', v => { nf.maxKm = +v; });
+    const clear = e => { e.preventDefault(); f.chip = ''; f.cuisine = ''; nf.maxKm = 0; showAll = false; saveNf(); drawNearby(); };
+    $('#nclear') && ($('#nclear').onclick = clear);
+    $('#nmore') && ($('#nmore').onclick = () => { showAll = true; drawNearby(); });
   };
   drawNearby();
 });
@@ -898,7 +927,7 @@ route(/^#\/settings$/, async () => {
     <div class="card"><b>Restore</b><p class="small muted">Load a backup file. Matching items are updated; nothing else is deleted.</p>
       <button class="btn block" id="imp">⬆️ Restore from file</button></div>
     <div class="card"><b>Install on your phone</b><p class="small muted">In Chrome, tap ⋮ then "Add to Home screen" (or "Install app"). After that, open Wayfare from its icon; it works with no internet. Once installed, you can tap Share on any place in Google Maps and choose Wayfare to save it.</p></div>
-    <p class="small muted" style="text-align:center">Wayfare v0.11 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
+    <p class="small muted" style="text-align:center">Wayfare v0.12 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
   $('#upd').onclick = async e => {
     e.preventDefault();
     if (!window.swReg) { toast('Updates aren’t available here'); return; }
