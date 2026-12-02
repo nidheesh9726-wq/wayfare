@@ -23,7 +23,7 @@ async function tx(store, mode, fn) {
     const t = d.transaction(store, mode), s = t.objectStore(store);
     let out; const r = fn(s);
     if (r) r.onsuccess = () => { out = r.result; };
-    t.oncomplete = () => res(out);
+    t.oncomplete = () => { if (mode === 'readwrite') noteChange(); res(out); };
     t.onerror = () => rej(t.error);
   });
 }
@@ -32,6 +32,66 @@ const get = (s, id) => tx(s, 'readonly', st => st.get(id));
 const put = (s, v) => tx(s, 'readwrite', st => st.put(v));
 const del = (s, id) => tx(s, 'readwrite', st => st.delete(id));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+// ---------- backup reminders ----------
+// Everything lives only on this phone, so the app nudges you to save a backup file.
+// 'unsavedSince' is when the first change after the last backup was made; a backup clears it.
+const DAY = 86400000;
+const ls = {
+  get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+  del: k => { try { localStorage.removeItem(k); } catch {} },
+};
+function noteChange() { if (!ls.get('unsavedSince')) ls.set('unsavedSince', Date.now()); }
+const backupEvery = () => { const v = ls.get('backupEvery'); return v === null ? 7 : +v; }; // days, 0 = off
+function markBackedUp() { ls.set('lastBackup', Date.now()); ls.del('unsavedSince'); ls.del('backupSnooze'); updateBackupDot(); }
+function ago(ms) {
+  const d = Math.floor((Date.now() - ms) / DAY);
+  return d <= 0 ? 'today' : d === 1 ? 'yesterday' : d < 60 ? `${d} days ago` : `${Math.round(d / 30)} months ago`;
+}
+// Phones that had data before reminders existed: count it as unsaved since the last backup (or since ever).
+async function initBackupTracking() {
+  if (ls.get('backupTracking')) return;
+  ls.set('backupTracking', '1');
+  if (ls.get('unsavedSince')) return;
+  const n = (await tx('trips', 'readonly', s => s.count())) + (await tx('restaurants', 'readonly', s => s.count()));
+  if (n) ls.set('unsavedSince', ls.get('lastBackup') || 1);
+}
+// Returns null, or { msg } when it's time to remind.
+async function backupDue() {
+  const every = backupEvery(), since = +ls.get('unsavedSince') || 0;
+  if (!every || !since || Date.now() < (+ls.get('backupSnooze') || 0)) return null;
+  const last = +ls.get('lastBackup') || 0;
+  const lastTxt = last ? `Your last backup was ${ago(last)}.` : 'You haven’t saved a backup yet.';
+  // A trip starting in the next 3 days: remind now, so a lost phone abroad doesn't lose the plans.
+  const today = todayISO(), soon = addDays(today, 3);
+  const trip = (await all('trips')).filter(t => t.start && t.start >= today && t.start <= soon).sort((a, b) => a.start.localeCompare(b.start))[0];
+  if (trip) {
+    const n = Math.round((Date.parse(trip.start) - Date.parse(today)) / DAY);
+    return { msg: `${esc(trip.name || 'Your trip')} starts ${n === 0 ? 'today' : n === 1 ? 'tomorrow' : `in ${n} days`}. ${lastTxt} Save one before you go.` };
+  }
+  if (Date.now() - since < every * DAY) return null;
+  return { msg: last ? `${lastTxt} You’ve made changes since then.` : `${lastTxt} It keeps your trips and photos safe if this phone is lost.` };
+}
+async function updateBackupDot() {
+  const due = await backupDue().catch(() => null);
+  document.querySelector('nav.tabs a[data-tab="settings"]')?.classList.toggle('due', !!due);
+}
+// Banner shown on the main lists (Trips, Restaurants, Places) when a backup is due.
+async function backupNudge() {
+  const due = await backupDue().catch(() => null);
+  updateBackupDot();
+  if (!due || $('#bnudge')) return;
+  const b = document.createElement('div'); b.className = 'card nudge'; b.id = 'bnudge';
+  b.innerHTML = `<div><b>💾 Time for a backup</b><div class="small muted">${due.msg}</div></div>
+    <div class="row" style="margin-top:10px"><button class="btn primary grow" data-b="now">Back up now</button><button class="btn" data-b="later">Later</button></div>`;
+  b.onclick = async e => {
+    const a = e.target.closest('button')?.dataset.b; if (!a) return;
+    if (a === 'later') { ls.set('backupSnooze', Date.now() + DAY); b.remove(); updateBackupDot(); toast('I’ll remind you tomorrow'); }
+    if (a === 'now' && await backupNow()) b.remove();
+  };
+  app.prepend(b);
+}
 
 // ---------- helpers ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -286,7 +346,11 @@ async function render() {
   const h = location.hash || '#/trips';
   for (const [re, fn] of routes) {
     const m = h.match(re);
-    if (m) { app.innerHTML = ''; window.scrollTo(0, 0); await fn(...m.slice(1).map(decodeURIComponent)); return; }
+    if (m) {
+      app.innerHTML = ''; window.scrollTo(0, 0); await fn(...m.slice(1).map(decodeURIComponent));
+      if (/^#\/(trips|food|places)$/.test(h)) backupNudge(); else updateBackupDot();
+      return;
+    }
   }
   location.hash = '#/trips';
 }
@@ -1170,19 +1234,41 @@ route(/^#\/day\/([^/]+)\/([^/]+)$/, async (tid, did) => {
 const blobToDataURL = b => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });
 const dataURLToBlob = async u => (await fetch(u)).blob();
 
+// Saves everything, photos included, into one file. On Android it opens the Share menu, so you can pick
+// Google Drive (or any app) in one tap; elsewhere it downloads the file. Returns true once saved.
+async function backupNow() {
+  toast('Preparing backup…');
+  const ph = await all('photos');
+  const data = { app: 'wayfare', version: 1, exported: new Date().toISOString(), trips: await all('trips'), restaurants: await all('restaurants'),
+    photos: await Promise.all(ph.map(async p => ({ id: p.id, caption: p.caption, created: p.created, data: await blobToDataURL(p.blob) }))) };
+  const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+  const name = `wayfare-backup-${todayISO()}.json`;
+  const file = new File([blob], name, { type: 'application/json' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: name }); markBackedUp(); toast('Backup saved'); return true; } catch (e) { if (e.name === 'AbortError') return false; }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  markBackedUp(); toast('Backup file downloaded'); return true;
+}
+
 route(/^#\/settings$/, async () => {
   setTab('settings'); setHeader('Backup');
   const [trips, rests, photos] = await Promise.all([all('trips'), all('restaurants'), tx('photos', 'readonly', s => s.count())]);
   let usage = '';
   if (navigator.storage?.estimate) { const e = await navigator.storage.estimate(); usage = `${(e.usage / 1048576).toFixed(1)} MB used`; }
   const persisted = navigator.storage?.persisted ? await navigator.storage.persisted() : false;
-  const last = localStorage.getItem('lastBackup');
+  const last = +ls.get('lastBackup') || 0, unsaved = !!ls.get('unsavedSince'), every = backupEvery();
   app.innerHTML = `
     <div class="card"><b>On this phone</b><div class="small muted">${trips.length} trips · ${ofKind(rests, 'food').length} restaurants · ${ofKind(rests, 'place').length} places · ${photos} photos ${usage ? '· ' + usage : ''}</div>
       <div class="small" style="margin-top:6px">${persisted ? '🔒 Protected from automatic clean-up' : '⚠️ Not yet protected from automatic clean-up.'}</div>
       ${persisted ? '' : '<button class="btn" id="persist" style="margin-top:8px">Protect my data</button>'}</div>
-    <div class="card"><b>Back up</b><p class="small muted">Saves everything, photos included, into one file. Keep it in Google Drive so you can restore it on a new phone.${last ? '<br>Last backup: ' + new Date(+last).toLocaleString() : ''}</p>
-      <button class="btn primary block" id="exp">⬇️ Save backup file</button></div>
+    <div class="card"><b>Back up</b><p class="small muted">Saves everything, photos included, into one file. Keep it in Google Drive so you can restore it on a new phone.</p>
+      <div class="small" style="margin-bottom:10px">${last ? `Last backup: ${ago(last)} (${new Date(last).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })})` : 'No backup saved yet.'}
+        ${unsaved ? '<br>⚠️ You have changes that aren’t in a backup yet.' : last ? '<br>✅ Everything is backed up.' : ''}</div>
+      <button class="btn primary block" id="exp">⬇️ Save backup file</button>
+      <label class="f" for="every" style="margin-top:12px">Remind me to back up</label>
+      <select id="every">${[[3, 'Every 3 days'], [7, 'Every week'], [14, 'Every 2 weeks'], [30, 'Every month'], [0, 'Never']].map(([v, l]) => `<option value="${v}" ${v === every ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <p class="small muted" style="margin:6px 0 0">Only when something changed since the last backup, and always a few days before a trip starts.</p></div>
     <div class="card"><b>Restore</b><p class="small muted">Load a backup file. Matching items are updated; nothing else is deleted.</p>
       <button class="btn block" id="imp">⬆️ Restore from file</button></div>
     <div class="card"><b>Install on your phone</b><p class="small muted">In Chrome, tap ⋮ then "Add to Home screen" (or "Install app"). After that, open Wayfare from its icon; it works with no internet. Once installed, you can tap Share on any place in Google Maps and choose Wayfare to save it.</p></div>
@@ -1198,20 +1284,8 @@ route(/^#\/settings$/, async () => {
     } catch { toast('Couldn’t check. Are you online?'); }
   };
   $('#persist') && ($('#persist').onclick = async () => { const ok = await navigator.storage.persist(); toast(ok ? 'Protected' : 'Chrome declined. Install the app first, then try again.'); render(); });
-  $('#exp').onclick = async () => {
-    toast('Preparing backup…');
-    const ph = await all('photos');
-    const data = { app: 'wayfare', version: 1, exported: new Date().toISOString(), trips: await all('trips'), restaurants: await all('restaurants'),
-      photos: await Promise.all(ph.map(async p => ({ id: p.id, caption: p.caption, created: p.created, data: await blobToDataURL(p.blob) }))) };
-    const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
-    const name = `wayfare-backup-${todayISO()}.json`;
-    const file = new File([blob], name, { type: 'application/json' });
-    if (navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: name }); localStorage.setItem('lastBackup', Date.now()); render(); return; } catch (e) { if (e.name === 'AbortError') return; }
-    }
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
-    localStorage.setItem('lastBackup', Date.now()); setTimeout(render, 500);
-  };
+  $('#exp').onclick = async () => { if (await backupNow()) render(); };
+  $('#every').onchange = e => { ls.set('backupEvery', e.target.value); ls.del('backupSnooze'); updateBackupDot(); toast(+e.target.value ? 'Reminder updated' : 'Reminders turned off'); };
   $('#imp').onclick = () => {
     const i = document.createElement('input'); i.type = 'file'; i.accept = 'application/json,.json';
     i.onchange = async () => {
@@ -1241,4 +1315,4 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   // When a new version is installed, reload once so it shows straight away.
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !document.querySelector('.sheet-bg')) location.reload(); });
 }
-migrateFronts().catch(() => {}).then(render);
+initBackupTracking().catch(() => {}).then(migrateFronts).catch(() => {}).then(render);
