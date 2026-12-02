@@ -1293,8 +1293,8 @@ function loadLeaflet() {
 // The street map background. Warns once if it can't load (no internet).
 function osmLayer(L) {
   let warned = false;
-  return L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' })
-    .on('tileerror', () => { if (!warned) { warned = true; toast('The map background needs internet. Your pins still show.'); } });
+  return L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, crossOrigin: true, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' })
+    .on('tileerror', () => { if (!warned) { warned = true; toast('No internet: only map areas you looked at before can show. Your pins still show.'); } });
 }
 const mapState = { show: 'all', trip: '', city: '' };
 try { Object.assign(mapState, JSON.parse(localStorage.getItem('mapState') || '{}')); } catch {}
@@ -1528,8 +1528,18 @@ route(/^#\/settings$/, async () => {
       <p class="small muted" style="margin:6px 0 0">Only when something changed since the last backup, and always a few days before a trip starts.</p></div>
     <div class="card"><b>Restore</b><p class="small muted">Load a backup file. Matching items are updated; nothing else is deleted.</p>
       <button class="btn block" id="imp">⬆️ Restore from file</button></div>
+    <div class="card"><b>Offline map</b><p class="small muted">Map areas you look at while online are kept on this phone, so they work later without data. Before a trip, on Wi‑Fi, open the Map, pick the trip, and zoom in on each neighbourhood you’ll visit (and each day’s route). Areas you haven’t looked at stay blank offline.</p>
+      <div class="small" id="tilesinfo">Checking…</div>
+      <button class="btn" id="tilesclear" style="margin-top:8px">Clear saved map</button></div>
     <div class="card"><b>Install on your phone</b><p class="small muted">In Chrome, tap ⋮ then "Add to Home screen" (or "Install app"). After that, open Wayfare from its icon; it works with no internet. Once installed, you can tap Share on any place in Google Maps and choose Wayfare to save it.</p></div>
-    <p class="small muted" style="text-align:center">Wayfare v0.16 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
+    <p class="small muted" style="text-align:center">Wayfare v0.17 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
+  (async () => {
+    try {
+      const c = await caches.open('wayfare-tiles'), n = (await c.keys()).length;
+      $('#tilesinfo').textContent = n ? `${n} map squares saved` : 'Nothing saved yet.';
+    } catch { $('#tilesinfo').textContent = ''; }
+  })();
+  $('#tilesclear').onclick = async () => { try { await caches.delete('wayfare-tiles'); } catch {} toast('Saved map cleared'); render(); };
   $('#upd').onclick = async e => {
     e.preventDefault();
     if (!window.swReg) { toast('Updates aren’t available here'); return; }
