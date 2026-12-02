@@ -94,6 +94,9 @@ ul.list input[type=checkbox]{width:22px;height:22px;flex:none;margin-top:1px;acc
 .slider .nav{position:absolute;top:50%;transform:translateY(-50%);background:rgba(0,0,0,.4);color:#fff;border:0;border-radius:50%;width:36px;height:36px;font-size:22px;line-height:1;cursor:pointer}
 .slider .prev{left:8px}.slider .next{right:8px}
 @media (hover:none){.slider .nav{display:none}}
+.nudge{border-left:4px solid var(--warn)}
+nav.tabs a{position:relative}
+nav.tabs a.due::after{content:"";position:absolute;top:8px;left:calc(50% + 10px);width:9px;height:9px;border-radius:50%;background:var(--warn);border:2px solid var(--card)}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(150px + env(safe-area-inset-bottom));background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:10px;z-index:40;font-size:14px}
 .searchbar{position:relative}
 .searchbar input{padding-left:38px}
