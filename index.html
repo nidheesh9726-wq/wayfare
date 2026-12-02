@@ -19,6 +19,7 @@
   --accent:#2dd4bf;--accent-ink:#04201d;--accent-soft:#16332f;--shadow:none;
 }}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
 body{padding-bottom:calc(72px + env(safe-area-inset-bottom))}
 header.top{position:sticky;top:0;z-index:5;background:var(--bg);padding:calc(12px + env(safe-area-inset-top)) 16px 8px;display:flex;align-items:center;gap:8px}
@@ -86,6 +87,19 @@ ul.list input[type=checkbox]{width:22px;height:22px;flex:none;margin-top:1px;acc
 .stophead{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:22px 2px 0;font-weight:700;font-size:18px}
 .dayadd{gap:6px}.dayadd .btn{padding:10px 4px;font-size:15px;white-space:nowrap}
 a.link{color:var(--accent);font-weight:600;text-decoration:none}
+.mapwrap{position:relative;isolation:isolate;z-index:0;margin-top:8px;border-radius:var(--radius);overflow:hidden;border:1px solid var(--line)}
+#map{height:60vh;background:var(--line);z-index:0}
+.mapme{position:absolute;right:10px;bottom:24px;z-index:500;font-size:20px;box-shadow:var(--shadow)}
+.pin{width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:17px;border:3px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}
+.pin.food{background:#f97316}
+.pin.place{background:#0f766e;border-radius:9px}
+.pin.seen{opacity:.6}
+.pin.group{width:40px;height:40px;border-radius:50%;color:#fff;font-weight:700;font-size:16px}
+.pin.group.mixed{background:#334155}
+.mpop{color:#1c1b19;font:14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.mpop img{width:100%;height:110px;object-fit:cover;border-radius:8px;display:block;margin-bottom:6px}
+.mpop .muted{color:#6b6862}.mpop .btn{padding:7px 12px;font-size:14px;flex:1}
+.mpop .btn.primary{color:#fff;background:#0f766e;border-color:#0f766e}.mpop .btn:not(.primary){color:#1c1b19;background:#fff;border-color:#e4e1da}
 </style>
 </head>
 <body>
@@ -95,6 +109,7 @@ a.link{color:var(--accent);font-weight:600;text-decoration:none}
   <a href="#/trips" data-tab="trips"><span class="ic">🗺️</span>Trips</a>
   <a href="#/food" data-tab="food"><span class="ic">🍜</span>Restaurants</a>
   <a href="#/places" data-tab="places"><span class="ic">🏛️</span>Places</a>
+  <a href="#/map" data-tab="map"><span class="ic">🧭</span>Map</a>
   <a href="#/settings" data-tab="settings"><span class="ic">⚙️</span>Backup</a>
 </nav>
 <script src="app.js"></script>
