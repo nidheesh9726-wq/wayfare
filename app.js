@@ -231,6 +231,50 @@ function fmtDist(km) {
   const d = km < 1 ? Math.round(km * 1000 / 10) * 10 + ' m' : km.toFixed(km < 10 ? 1 : 0) + ' km';
   return d + (km <= 3 ? ` · ~${Math.max(1, walk)} min walk` : '');
 }
+// ---------- branches (chain restaurants) ----------
+// One restaurant (name, dishes, food photos, notes) can have several branches, each with its own location.
+// The restaurant's own address, city, Maps link, location and front photos are its main branch, so records saved
+// before branches existed are simply restaurants with one branch. Other branches live in
+// r.branches = [{ id, label, address, city, mapsUrl, lat, lng, locSrc, frontPhotoIds }], and r.branchLabel can name the main one.
+// A "spot" is the restaurant with one branch's location laid over it, so it works anywhere a restaurant does
+// (distances, Navigate, map pins). spot.branchId is '' for the main branch. Trip plans keep it.branchId.
+const branchesOf = r => (r && Array.isArray(r.branches) ? r.branches : []);
+const isChain = r => branchesOf(r).length > 0;
+function spotOf(r, branchId) {
+  const b = branchId && branchesOf(r).find(x => x.id === branchId);
+  if (!b) return { ...r, branchId: '', branchName: r.branchLabel || '' };
+  const fr = b.frontPhotoIds?.length ? b.frontPhotoIds : fronts(r);
+  return { ...r, address: b.address || '', city: b.city || r.city || '', mapsUrl: b.mapsUrl || '', lat: b.lat, lng: b.lng, locSrc: b.locSrc,
+    frontPhotoIds: fr, frontPhotoId: fr[0] || null, branchId: b.id, branchName: b.label || '' };
+}
+const spotsOf = r => [spotOf(r), ...branchesOf(r).map(b => spotOf(r, b.id))];
+const spotKey = s => s.id + (s.branchId ? '/' + s.branchId : '');
+const itemKey = it => it.restaurantId + (it.branchId ? '/' + it.branchId : '');
+// What to call a branch: its name, else its address, else its city.
+const branchText = s => s.branchName || s.address || (s.branchId ? (s.city ? s.city + ' branch' : 'Other branch') : 'Main branch');
+const allCities = r => [...new Set(spotsOf(r).map(s => (s.city || '').trim()).filter(Boolean))];
+const inCity = (r, city) => allCities(r).some(c => c.toLowerCase() === city.toLowerCase());
+// The branch closest to a point (only branches with a saved location), or null.
+function nearestSpot(r, p) {
+  let best = null;
+  for (const s of spotsOf(r)) if (hasLoc(s)) { const km = distKm(p, s); if (!best || km < best.km) best = { s, km }; }
+  return best;
+}
+// "Ichiran Shibuya" and "Ichiran" look like the same chain.
+const normName = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+function sameChain(a, b) {
+  a = normName(a); b = normName(b);
+  if (!a || !b) return false;
+  const [s, l] = a.length <= b.length ? [a, b] : [b, a];
+  return s === l || (s.length >= 3 && l.startsWith(s + ' '));
+}
+// "Ichiran Shibuya" saved under "Ichiran" → branch name "Shibuya".
+function labelFrom(full, base) {
+  full = String(full || '').trim(); base = String(base || '').trim();
+  if (!base || normName(full) === normName(base) || !full.toLowerCase().startsWith(base.toLowerCase())) return '';
+  return full.slice(base.length).replace(/^[\s\-–—,:·|(]+/, '').replace(/\)\s*$/, '').trim();
+}
+
 function myPosition() {
   return new Promise((res, rej) => {
     if (!navigator.geolocation) return rej(new Error('Location is not available on this device'));
@@ -517,11 +561,12 @@ route(/^#\/trip\/([^/]+)$/, async id => {
       ${dayStops(d, rest).on.length ? `<a class="link small" href="#/day/${esc(t.id)}/${esc(d.id)}">🗺️ Route on map (${dayStops(d, rest).on.length} stop${dayStops(d, rest).on.length === 1 ? '' : 's'})</a>` : ''}</div>
       <button class="btn icon" data-dayedit="${d.id}" aria-label="Rename day">✏️</button></div>
       ${items.map(it => {
-        const r = it.restaurantId && rest[it.restaurantId];
+        const r0 = it.restaurantId && rest[it.restaurantId], r = r0 && spotOf(r0, it.branchId);
         const href = r ? '#/r/' + r.id : '';
         const maps = r ? mapsHref(r) : safeUrl(it.mapsUrl) || (it.place ? 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(it.place) : '');
         return `<div class="item"><div class="t">${esc(it.time || '')}</div><div class="grow">
           <div><b>${r ? chipIcon(r) + ' ' : ''}${esc(r ? r.name : it.title)}</b></div>
+          ${r && isChain(r0) ? `<div class="small muted">🔗 ${esc(branchText(r))} branch</div>` : ''}
           ${it.place && !r ? `<div class="small muted">${esc(it.place)}</div>` : ''}
           ${it.notes ? `<div class="small">${esc(it.notes)}</div>` : ''}
           <div class="small" style="margin-top:4px">${href ? `<a class="link" href="${href}">Details</a> · ` : ''}${maps ? `<a class="link" href="${esc(maps)}" target="_blank" rel="noopener">Map</a> · ` : ''}${(r || it.place) ? `<a class="link" href="${esc(navHref(r || { name: it.place }))}" target="_blank" rel="noopener">Navigate</a> · ` : ''}<a class="link" href="#" data-itemedit="${d.id}|${it.id}">Edit</a></div>
@@ -551,14 +596,17 @@ route(/^#\/trip\/([^/]+)$/, async id => {
   if (tday) document.getElementById('d-' + tday.id)?.scrollIntoView();
 });
 
-function editItem(t, dayId, itemId) {
+async function editItem(t, dayId, itemId) {
   const d = t.days.find(x => x.id === dayId);
   const it = d.items.find(x => x.id === itemId) || { id: uid(), time: '', title: '', place: '', mapsUrl: '', notes: '' };
+  // A chain restaurant on the plan: choose which of its branches you're going to.
+  const r = it.restaurantId && await get('restaurants', it.restaurantId), cur = r && spotOf(r, it.branchId).branchId;
   sheet(`<h2>${itemId ? 'Edit plan' : 'Add plan'} · ${fmtDate(d.date)}</h2>
     <div class="row"><div style="width:120px"><label class="f">Time</label><input id="it" type="time" value="${esc(it.time)}"></div>
-    <div class="grow"><label class="f">What</label><input id="iw" value="${esc(it.title)}" placeholder="TeamLab Planets" ${it.restaurantId ? 'disabled' : ''}></div></div>
+    <div class="grow"><label class="f">What</label><input id="iw" value="${esc(r ? r.name : it.title)}" placeholder="TeamLab Planets" ${it.restaurantId ? 'disabled' : ''}></div></div>
     ${it.restaurantId ? '' : `<label class="f">Place / address</label><input id="ip" value="${esc(it.place)}">
     <label class="f">Google Maps link (optional)</label><input id="im" value="${esc(it.mapsUrl)}" inputmode="url" placeholder="https://maps.app.goo.gl/…">`}
+    ${r && isChain(r) ? `<label class="f">Branch</label><select id="ib">${spotsOf(r).map(s => `<option value="${esc(s.branchId)}" ${s.branchId === cur ? 'selected' : ''}>${esc(branchText(s))}${s.city ? ' · ' + esc(s.city) : ''}</option>`).join('')}</select>` : ''}
     <label class="f">Notes</label><textarea id="in" placeholder="Tickets booked, ref ABC123">${esc(it.notes)}</textarea>
     <label class="f">Move to day</label><select id="iday">${t.days.map((x, i) => `<option value="${x.id}" ${x.id === dayId ? 'selected' : ''}>Day ${i + 1} · ${fmtDate(x.date)}</option>`).join('')}</select>
     <div class="row" style="margin-top:16px">${itemId ? '<button class="btn danger" id="idel">Remove</button>' : ''}<span class="grow"></span><button class="btn primary" id="isave">Save</button></div>`,
@@ -568,6 +616,7 @@ function editItem(t, dayId, itemId) {
         it.time = $('#it', el).value;
         if (!it.restaurantId) { it.title = $('#iw', el).value.trim() || 'Plan'; it.place = $('#ip', el).value.trim(); it.mapsUrl = $('#im', el).value.trim(); }
         it.notes = $('#in', el).value.trim();
+        if ($('#ib', el)) { if ($('#ib', el).value) it.branchId = $('#ib', el).value; else delete it.branchId; }
         d.items = d.items.filter(x => x.id !== it.id);
         t.days.find(x => x.id === $('#iday', el).value).items.push(it);
         await put('trips', t); close(); render();
@@ -624,7 +673,7 @@ async function editExpense(trip, exp, opts = {}) {
   const placeOptions = () => {
     const onTrip = new Set(), cities = new Set(tripStops(t).map(s => s.city.toLowerCase()));
     for (const d of t.days || []) for (const it of d.items) if (it.restaurantId) onTrip.add(it.restaurantId);
-    const near = saved.filter(r => onTrip.has(r.id) || cities.has((r.city || '').toLowerCase())), rest = saved.filter(r => !near.includes(r));
+    const near = saved.filter(r => onTrip.has(r.id) || allCities(r).some(c => cities.has(c.toLowerCase()))), rest = saved.filter(r => !near.includes(r));
     const opt = r => `<option value="${esc(r.id)}" ${r.id === e.restaurantId ? 'selected' : ''}>${chipIcon(r)} ${esc(r.name)}${r.city ? ' · ' + esc(r.city) : ''}</option>`;
     const byName = (a, b) => a.name.localeCompare(b.name);
     return `<option value="">None</option>${e.restaurantId && !byId[e.restaurantId] && e.placeName ? `<option value="" selected>${esc(e.placeName)} (deleted)</option>` : ''}
@@ -855,7 +904,7 @@ const ofKind = (list, kind) => list.filter(r => kindOf(r) === kind);
 async function pickForDay(t, dayId, kind) {
   const K = KINDS[kind];
   const city = stopByDay(t)[dayId]?.city || '';
-  const same = r => city && (r.city || '').toLowerCase() === city.toLowerCase() ? 0 : 1;
+  const same = r => city && inCity(r, city) ? 0 : 1;
   const list = ofKind(await all('restaurants'), kind).sort((a, b) => same(a) - same(b) || a.name.localeCompare(b.name));
   sheet(`<h2>Add a ${K.one} to this day</h2>
     <div class="searchbar"><span>🔎</span><input id="ps" placeholder="Search your ${K.title.toLowerCase()}"></div>
@@ -868,10 +917,22 @@ async function pickForDay(t, dayId, kind) {
         $('#pl', el).innerHTML = f.length ? `<ul class="list">${f.map(r => `<li data-id="${r.id}" style="cursor:pointer"><div class="grow"><b>${chipIcon(r)} ${esc(r.name)}</b><div class="small muted">${esc([r.cuisine, ...chipNames(r).slice(0, 1), r.city].filter(Boolean).join(' · '))}</div></div></li>`).join('')}</ul>` : '<p class="muted small">No matches.</p>';
       };
       draw(); $('#ps', el).oninput = draw;
-      $('#pl', el).onclick = async e => {
-        const li = e.target.closest('li[data-id]'); if (!li) return;
-        t.days.find(x => x.id === dayId).items.push({ id: uid(), time: '', title: '', restaurantId: li.dataset.id, notes: '' });
+      const add = async (id, branchId) => {
+        t.days.find(x => x.id === dayId).items.push({ id: uid(), time: '', title: '', restaurantId: id, ...(branchId ? { branchId } : {}), notes: '' });
         await put('trips', t); close(); render();
+      };
+      $('#pl', el).onclick = async e => {
+        const b = e.target.closest('li[data-branch]');
+        if (b) return add(b.dataset.rid, b.dataset.branch === 'main' ? '' : b.dataset.branch);
+        const li = e.target.closest('li[data-id]'); if (!li) return;
+        const r = list.find(x => x.id === li.dataset.id);
+        if (!isChain(r)) return add(r.id);
+        // A chain: ask which branch, with the ones in this day's city first.
+        const here = x => !!city && (x.city || '').toLowerCase() === city.toLowerCase();
+        const ss = spotsOf(r).sort((a, b) => here(b) - here(a));
+        $('#ps', el).closest('.searchbar').hidden = true; $('#pnew', el).hidden = true;
+        $('#pl', el).innerHTML = `<p class="small" style="margin:0 0 6px">Which branch of <b>${esc(r.name)}</b>?</p><ul class="list">${ss.map(x => `<li data-rid="${esc(r.id)}" data-branch="${esc(x.branchId || 'main')}" style="cursor:pointer"><div class="grow"><b>📍 ${esc(branchText(x))}</b>
+          <div class="small muted">${esc([x.branchName && x.address, x.city].filter(Boolean).join(' · '))}${hasLoc(x) ? '' : ' · no location yet'}</div></div></li>`).join('')}</ul>`;
       };
       $('#pnew', el).onclick = () => { close(); location.hash = `${K.newHash}?trip=${t.id}&day=${dayId}&city=${encodeURIComponent(city)}`; };
     });
@@ -887,7 +948,7 @@ async function cityOptions(extra) {
   };
   const trips = (await all('trips')).sort((a, b) => (b.start || '').localeCompare(a.start || ''));
   for (const t of trips) add(tripStops(t).map(s => s.city), t.name);
-  add([...(await all('restaurants')).map(r => r.city), extra].sort(), 'Other cities');
+  add([...(await all('restaurants')).flatMap(allCities), extra].sort(), 'Other cities');
   return { groups, canonical: c => seen.get((c || '').trim().toLowerCase()) || (c || '').trim() };
 }
 
@@ -912,7 +973,7 @@ async function listView(kind) {
   // Something belongs to a trip if it's on one of its days OR it's in one of the trip's cities.
   const tripCities = Object.fromEntries(trips.map(t => [t.id, new Set(tripStops(t).map(s => s.city.toLowerCase()))]));
   if (st.trip && !tripCities[st.trip]) st.trip = ''; // trip was deleted
-  const cities = [...new Map(list.filter(r => r.city).map(r => [r.city.toLowerCase(), r.city])).values()].sort();
+  const cities = [...new Map(list.flatMap(allCities).map(c => [c.toLowerCase(), c])).values()].sort();
   const cuisines = [...new Set(list.map(r => r.cuisine).filter(Boolean))].sort();
 
   app.innerHTML = `
@@ -947,15 +1008,15 @@ async function listView(kind) {
     saveState(kind);
     const words = st.q.toLowerCase().split(/\s+/).filter(Boolean);
     let f = list.filter(r => {
-      if (st.city && (r.city || '').toLowerCase() !== st.city.toLowerCase()) return false;
+      if (st.city && !inCity(r, st.city)) return false;
       if (st.cuisine && r.cuisine !== st.cuisine) return false;
       if (st.chip && !(r[K.field] || []).includes(st.chip)) return false;
       if (st.show === 'todo' && r.visited) return false;
       if (st.show === 'visited' && !r.visited) return false;
       if (st.show === 'fav' && (r.rating || 0) < 4) return false;
-      if (st.trip && !(tripOf[r.id]?.has(st.trip)) && !tripCities[st.trip].has((r.city || '').toLowerCase())) return false;
+      if (st.trip && !(tripOf[r.id]?.has(st.trip)) && !allCities(r).some(c => tripCities[st.trip].has(c.toLowerCase()))) return false;
       if (words.length) {
-        const hay = [r.name, r.city, r.cuisine, r.address, r.notes, ...(r.mustTry || []), ...(r.toOrder || []).map(x => x.text), ...(r.tags || []), ...chipNames(r)].join(' ').toLowerCase();
+        const hay = [r.name, ...spotsOf(r).flatMap(x => [x.city, x.address, x.branchName]), r.cuisine, r.notes, ...(r.mustTry || []), ...(r.toOrder || []).map(x => x.text), ...(r.tags || []), ...chipNames(r)].join(' ').toLowerCase();
         return words.every(w => hay.includes(w));
       }
       return true;
@@ -965,8 +1026,10 @@ async function listView(kind) {
       name: (a, b) => a.name.localeCompare(b.name),
       rating: (a, b) => (b.rating || 0) - (a.rating || 0) || a.name.localeCompare(b.name),
       city: (a, b) => (a.city || '~').localeCompare(b.city || '~') || a.name.localeCompare(b.name),
-      near: (a, b) => (hasLoc(a) && here ? distKm(here, a) : 1e9) - (hasLoc(b) && here ? distKm(here, b) : 1e9) || a.name.localeCompare(b.name),
+      near: (a, b) => (near(a)?.km ?? 1e9) - (near(b)?.km ?? 1e9) || a.name.localeCompare(b.name),
     }[st.sort];
+    // Chains count by their closest branch.
+    const nearMemo = new Map(), near = r => { if (!here) return null; if (!nearMemo.has(r)) nearMemo.set(r, nearestSpot(r, here)); return nearMemo.get(r); };
     f.sort(by);
     const box = $('#results');
     if (!list.length) {
@@ -983,8 +1046,9 @@ async function listView(kind) {
       <a class="card rcard" href="#/r/${r.id}">
         ${r.frontPhotoId ? `<img class="thumb" data-pid="${r.frontPhotoId}" alt="">` : r.foodPhotoIds?.[0] ? `<img class="thumb" data-pid="${r.foodPhotoIds[0]}" alt="">` : `<div class="thumb ph">${chipIcon(r)}</div>`}
         <div class="grow"><h3>${esc(r.name)} ${r.visited ? '✅' : ''}</h3>
-          <div class="small muted">${esc([r.cuisine, r.city].filter(Boolean).join(' · '))} ${priceText(r)} ${stars(r.rating)}</div>
-          ${st.sort === 'near' && here && hasLoc(r) ? `<div class="small">📍 ${fmtDist(distKm(here, r))}</div>` : ''}
+          <div class="small muted">${esc([r.cuisine, ...(isChain(r) ? [allCities(r).join(', ')] : [r.city])].filter(Boolean).join(' · '))} ${priceText(r)} ${stars(r.rating)}</div>
+          ${isChain(r) ? `<div class="small">🔗 ${spotsOf(r).length} branches</div>` : ''}
+          ${st.sort === 'near' && near(r) ? `<div class="small">📍 ${fmtDist(near(r).km)}${isChain(r) ? ` · ${esc(branchText(near(r).s))}` : ''}</div>` : ''}
           ${r.mustTry?.length ? `<div class="small">⭐ ${esc(r.mustTry.slice(0, 3).join(', '))}${r.mustTry.length > 3 ? '…' : ''}</div>` : ''}
           ${chipTags(r)}${(r.tags || []).map(x => `<span class="tag">${esc(x)}</span>`).join('')}
         </div></a>`).join('');
@@ -1015,6 +1079,7 @@ route(/^#\/r\/([^/]+)$/, async id => {
   setTab(K.tab);
   setHeader(r.name, { back: true, actions: `<a class="btn icon" href="#/r-edit/${r.id}" aria-label="Edit">✏️</a>` });
   const maps = mapsHref(r);
+  const spots = spotsOf(r), chain = spots.length > 1;
   const trips = await all('trips');
   const onDays = [];
   const fr = fronts(r);
@@ -1027,17 +1092,20 @@ route(/^#\/r\/([^/]+)$/, async id => {
       ${fr.length > 1 ? '<button class="btn" id="coverfront" hidden>★ Make cover</button>' : ''}<button class="btn" id="delfront" aria-label="Remove this photo">🗑️</button></div>` : ''}
     <div style="margin-top:12px">
       <div class="small muted">${esc([r.cuisine, r.city].filter(Boolean).join(' · '))} ${priceText(r)}</div>
-      ${r.address ? `<div class="small">${esc(r.address)}</div>` : ''}
-      <div style="margin-top:4px">${chipTags(r)}${(r.tags || []).map(x => `<span class="tag">${esc(x)}</span>`).join('')}</div>
+      ${r.address && !chain ? `<div class="small">${esc(r.address)}</div>` : ''}
+      <div style="margin-top:4px">${chain ? `<span class="tag">🔗 ${spots.length} branches</span>` : ''}${chipTags(r)}${(r.tags || []).map(x => `<span class="tag">${esc(x)}</span>`).join('')}</div>
     </div>
-    <div class="row" style="margin-top:12px">
+    ${chain ? '' : `<div class="row" style="margin-top:12px">
       ${navHref(r) ? `<a class="btn primary grow" href="${esc(navHref(r))}" target="_blank" rel="noopener">🧭 Navigate</a>` : ''}
       ${maps ? `<a class="btn grow" href="${esc(maps)}" target="_blank" rel="noopener">📍 Maps</a>` : ''}
-    </div>
+    </div>`}
     <div class="row" style="margin-top:8px">
-      ${hasLoc(r) ? `<a class="btn grow" href="#/map?focus=${esc(r.id)}">🗺️ View on map</a>` : ''}
+      ${spots.some(hasLoc) ? `<a class="btn grow" href="#/map?focus=${esc(r.id)}">🗺️ ${chain ? 'All branches on map' : 'View on map'}</a>` : ''}
       <button class="btn grow" id="visit">${r.visited ? '✅ Visited' : 'Mark visited'}</button>
     </div>
+    ${kindOf(r) !== 'food' ? '' : chain ? `<h2 class="row" style="align-items:center"><span class="grow">Branches</span><button class="btn" id="bnear" style="font-size:14px;font-weight:normal">📍 Nearest to me</button></h2>
+      <div class="card" id="branches"></div>`
+      : `<p class="small" style="margin:10px 0 0"><a class="link" href="#" id="addbranch">🔗 Part of a chain? Add another branch</a></p>`}
     ${r.visited || r.rating ? `<div class="card"><div class="small muted">Your rating</div><div class="starpick" id="sp">${[1, 2, 3, 4, 5].map(n => `<button data-n="${n}" class="${n <= (r.rating || 0) ? 'on' : ''}">★</button>`).join('')}</div></div>` : ''}
 
     <h2>${K.listA}</h2>
@@ -1061,6 +1129,39 @@ route(/^#\/r\/([^/]+)$/, async id => {
   hydrateImgs();
 
   const save = async () => { r.updated = Date.now(); await put('restaurants', r); };
+  // Branches: each one with its own Navigate, map and edit buttons. "Nearest to me" sorts them by distance.
+  let me = null;
+  const drawBranches = () => {
+    const box = $('#branches'); if (!box) return;
+    const rows = spots.map(s => ({ s, km: me && hasLoc(s) ? distKm(me, s) : null }));
+    if (me) rows.sort((a, b) => (a.km ?? 1e9) - (b.km ?? 1e9));
+    box.innerHTML = `<ul class="list">${rows.map(({ s, km }, i) => {
+      const own = s.branchId ? branchesOf(r).find(b => b.id === s.branchId).frontPhotoIds || [] : fr;
+      return `<li style="align-items:center">
+        ${own.length ? `<img class="thumb" style="width:52px;height:52px;cursor:pointer" data-pid="${esc(own[0])}" data-bview="${esc(s.branchId)}" alt="">` : `<div class="thumb ph" style="width:52px;height:52px;font-size:22px">📍</div>`}
+        <div class="grow" style="min-width:0"><b>${esc(branchText(s))}</b>${!s.branchId ? ' <span class="tag">Main</span>' : ''}${me && i === 0 && km !== null ? ' <span class="tag">Nearest</span>' : ''}
+          <div class="small muted">${esc([s.branchName && s.address, s.city].filter(Boolean).join(' · '))}</div>
+          <div class="small">${km !== null ? '📍 ' + fmtDist(km) : hasLoc(s) ? '' : '<span class="muted">No location yet</span>'}</div></div>
+        <div class="row" style="gap:4px;flex:none">
+          ${navHref(s) ? `<a class="btn icon" href="${esc(navHref(s))}" target="_blank" rel="noopener" aria-label="Navigate to ${esc(branchText(s))}">🧭</a>` : ''}
+          ${hasLoc(s) ? `<a class="btn icon" href="#/map?focus=${esc(r.id)}${s.branchId ? '&b=' + esc(s.branchId) : '&b=main'}" aria-label="View on map">🗺️</a>` : ''}
+          <button class="btn icon" data-bedit="${esc(s.branchId)}" aria-label="Edit branch">✏️</button></div></li>`;
+    }).join('')}</ul>
+      <button class="btn block" id="addbranch2" style="margin-top:8px">＋ Add another branch</button>`;
+    hydrateImgs(box);
+  };
+  drawBranches();
+  $('#branches') && ($('#branches').onclick = e => {
+    const v = e.target.closest('[data-bview]');
+    if (v) { const b = branchesOf(r).find(x => x.id === v.dataset.bview); viewer(b ? b.frontPhotoIds : fr, 0, `${r.name} · ${branchText(spotOf(r, v.dataset.bview))}`); return; }
+    const ed = e.target.closest('[data-bedit]');
+    if (ed) editBranch(r, ed.dataset.bedit, render);
+    if (e.target.closest('#addbranch2')) editBranch(r, null, render);
+  });
+  $('#addbranch') && ($('#addbranch').onclick = e => { e.preventDefault(); editBranch(r, null, render); });
+  $('#bnear') && ($('#bnear').onclick = async () => {
+    try { toast('Finding you…'); me = await myPosition(); drawBranches(); } catch (err) { toast(err.message); }
+  });
   // Front photos: add several, swipe through them, make one the cover (shown in lists and on the map), or remove one.
   const addFront = async () => { const f = await pickFiles(true); if (!f.length) return; toast('Saving photos…'); setFronts(r, [...fr, ...(await savePhotos(f, 'Front'))]); await save(); render(); };
   $('#addfront') && ($('#addfront').onclick = addFront);
@@ -1079,8 +1180,7 @@ route(/^#\/r\/([^/]+)$/, async id => {
   // Add expense: pick the trip happening today, else the latest trip that goes to this city, else the newest trip.
   $('#addexp') && ($('#addexp').onclick = () => {
     const today = todayISO(), byStart = [...trips].sort((a, b) => (b.start || '').localeCompare(a.start || ''));
-    const city = (r.city || '').toLowerCase();
-    const t = byStart.find(x => x.start <= today && today <= x.end) || byStart.find(x => tripStops(x).some(s => s.city.toLowerCase() === city)) || byStart[0];
+    const t = byStart.find(x => x.start <= today && today <= x.end) || byStart.find(x => tripStops(x).some(s => inCity(r, s.city))) || byStart[0];
     editExpense(t, null, { placeId: r.id, trips: byStart });
   });
   $('#sp') && ($('#sp').onclick = async e => { const b = e.target.closest('[data-n]'); if (!b) return; const n = +b.dataset.n; r.rating = r.rating === n ? 0 : n; await save(); render(); });
@@ -1099,12 +1199,16 @@ route(/^#\/r\/([^/]+)$/, async id => {
   try { const sv = JSON.parse(localStorage.getItem('nearFilters') || '{}'); Object.assign(nf.food, sv.food); Object.assign(nf.place, sv.place); nf.maxKm = +sv.maxKm || 0; } catch {}
   const saveNf = () => { try { localStorage.setItem('nearFilters', JSON.stringify(nf)); } catch {} };
   let showAll = false;
+  // For a chain, "nearby" is measured from one branch at a time (picked with chips). For other chains in the
+  // list, their closest branch counts.
+  const located = spots.filter(hasLoc);
+  let from = located[0];
   const drawNearby = () => {
     const box = $('#nearby');
-    if (!hasLoc(r)) { box.innerHTML = '<div id="locblk"></div>'; locationBlock($('#locblk'), r, () => [r.name, r.city].filter(Boolean).join(', '), async () => { await save(); drawNearby(); }); return; }
+    if (!from) { box.innerHTML = '<div id="locblk"></div>'; locationBlock($('#locblk'), r, () => [r.name, r.city].filter(Boolean).join(', '), async () => { await save(); render(); }); return; }
     const K = KINDS[nearKind], f = nf[nearKind];
     const cands = ofKind(everything, nearKind);
-    const withLoc = cands.filter(hasLoc).map(x => ({ x, km: distKm(r, x) })).sort((a, b) => a.km - b.km);
+    const withLoc = cands.map(x => ({ x, n: nearestSpot(x, from) })).filter(({ n }) => n).map(({ x, n }) => ({ x, km: n.km, s: n.s })).sort((a, b) => a.km - b.km);
     // Only offer types and cuisines that some nearby spot actually has (plus whatever is already picked).
     const types = K.chips.filter(([k]) => k === f.chip || withLoc.some(({ x }) => (x[K.field] || []).includes(k)));
     const cuisines = nearKind === 'food' ? [...new Set(withLoc.map(({ x }) => x.cuisine).filter(Boolean).concat(f.cuisine ? [f.cuisine] : []))].sort() : [];
@@ -1113,27 +1217,30 @@ route(/^#\/r\/([^/]+)$/, async id => {
     const filtering = !!(f.chip || f.cuisine || nf.maxKm);
     const shown = showAll ? matches : matches.slice(0, 8), missing = cands.length - withLoc.length;
     const chipRow = (id, attr, items, cur) => `<div class="chips" id="${id}">${items.map(([v, l]) => `<button class="chip ${String(cur) === String(v) ? 'on' : ''}" data-${attr}="${esc(String(v))}">${l}</button>`).join('')}</div>`;
-    box.innerHTML = `<div class="chips" id="nk">
+    box.innerHTML = `${located.length > 1 ? `<div class="small muted">From the branch at</div>
+      <div class="chips" id="nfrom">${located.map(s => `<button class="chip ${s === from ? 'on' : ''}" data-nfrom="${esc(s.branchId)}">📍 ${esc(branchText(s))}</button>`).join('')}</div>` : ''}
+      <div class="chips" id="nk">
         <button class="chip ${nearKind === 'food' ? 'on' : ''}" data-nk="food">🍽️ Restaurants</button><button class="chip ${nearKind === 'place' ? 'on' : ''}" data-nk="place">📍 Places</button></div>
       ${withLoc.length ? `${types.length ? chipRow('ntype', 'nt', [['', K.anyChip], ...types.map(([k, ic, l]) => [k, `${ic} ${l}`])], f.chip) : ''}
       ${cuisines.length ? chipRow('ncui', 'nc', [['', 'Any cuisine'], ...cuisines.map(c => [c, esc(c)])], f.cuisine) : ''}
       ${chipRow('ndist', 'nd', NEAR_DIST.map(([v, l]) => [v, v ? `📏 Within ${l}` : `📏 ${l}`]), nf.maxKm)}
       <div class="small muted" style="margin:4px 0 2px">${filtering ? `${matches.length} of ${withLoc.length} match · <a class="link" href="#" id="nclear">Clear filters</a>` : `Closest first`}</div>` : ''}
-      ${shown.length ? `<ul class="list">${shown.map(({ x, km }) => `<li style="align-items:center"><a class="rcard grow" href="#/r/${x.id}" style="align-items:center">
-          ${x.frontPhotoId ? `<img class="thumb" style="width:52px;height:52px" data-pid="${x.frontPhotoId}" alt="">` : `<div class="thumb ph" style="width:52px;height:52px;font-size:22px">${chipIcon(x)}</div>`}
-          <div class="grow"><b>${esc(x.name)}</b> ${x.visited ? '✅' : ''}<div class="small muted">${esc([fmtDist(km), x.cuisine].filter(Boolean).join(' · '))}</div><div>${chipTags(x)}</div></div></a>
-          <a class="btn icon" style="flex:none;font-size:14px" href="${esc(routeHref(r, x, km <= 2 ? 'walking' : ''))}" target="_blank" rel="noopener" aria-label="Route from ${esc(r.name)} to ${esc(x.name)}">↪️ Route</a></li>`).join('')}</ul>
+      ${shown.length ? `<ul class="list">${shown.map(({ x, km, s }) => `<li style="align-items:center"><a class="rcard grow" href="#/r/${x.id}" style="align-items:center">
+          ${s.frontPhotoId ? `<img class="thumb" style="width:52px;height:52px" data-pid="${s.frontPhotoId}" alt="">` : `<div class="thumb ph" style="width:52px;height:52px;font-size:22px">${chipIcon(x)}</div>`}
+          <div class="grow"><b>${esc(x.name)}</b> ${x.visited ? '✅' : ''}${isChain(x) ? `<div class="small">🔗 ${esc(branchText(s))} branch</div>` : ''}<div class="small muted">${esc([fmtDist(km), x.cuisine].filter(Boolean).join(' · '))}</div><div>${chipTags(x)}</div></div></a>
+          <a class="btn icon" style="flex:none;font-size:14px" href="${esc(routeHref(from, s, km <= 2 ? 'walking' : ''))}" target="_blank" rel="noopener" aria-label="Route from ${esc(r.name)} to ${esc(x.name)}">↪️ Route</a></li>`).join('')}</ul>
           ${matches.length > shown.length ? `<p style="margin:8px 0 0"><button class="btn" id="nmore">Show all ${matches.length}</button></p>` : ''}`
         : withLoc.length ? `<p class="small muted">Nothing nearby matches these filters. Try a wider distance or another type.</p>`
         : `<p class="small muted">No ${K.title.toLowerCase()} with a location yet.</p>`}
       ${missing ? `<p class="small muted" style="margin:8px 0 0">${missing} other ${missing === 1 ? K.one : K.title.toLowerCase()} ${missing === 1 ? 'has' : 'have'} no location yet, so ${missing === 1 ? 'it isn’t' : 'they aren’t'} included.</p>` : ''}
-      <p class="small muted" style="margin:8px 0 0">↪️ Route shows the way from ${esc(r.name)} to that spot.</p>
-      <p class="small muted" style="margin:8px 0 0">📍 This ${KINDS[kindOf(r)].one}’s location: ${esc({ link: 'from the Maps link', gps: 'from your phone’s GPS', lookup: 'looked up by name', typed: 'pasted coordinates' }[r.locSrc] || 'saved')}. Change it with ✏️.</p>`;
+      <p class="small muted" style="margin:8px 0 0">↪️ Route shows the way from ${esc(r.name)}${chain ? ` (${esc(branchText(from))})` : ''} to that spot.${cands.some(isChain) ? ' For chains, their closest branch counts.' : ''}</p>
+      <p class="small muted" style="margin:8px 0 0">📍 This ${chain ? 'branch' : KINDS[kindOf(r)].one}’s location: ${esc({ link: 'from the Maps link', gps: 'from your phone’s GPS', lookup: 'looked up by name', typed: 'pasted coordinates' }[from.locSrc] || 'saved')}. Change it with ✏️.</p>`;
     hydrateImgs(box);
     // Keep each row's picked chip in view (rows scroll sideways on a phone).
     box.querySelectorAll('.chips').forEach(row => { const on = row.querySelector('.chip.on'); row.scrollLeft = on ? on.offsetLeft - row.offsetLeft - 16 : 0; });
     const pick = (sel, attr, set) => { const el = $(sel); if (el) el.onclick = e => { const c = e.target.closest(`[data-${attr}]`); if (c) { set(c.dataset[attr]); showAll = false; saveNf(); drawNearby(); } }; };
     pick('#nk', 'nk', v => { nearKind = v; });
+    pick('#nfrom', 'nfrom', v => { from = located.find(s => s.branchId === v) || from; });
     pick('#ntype', 'nt', v => { f.chip = v; });
     pick('#ncui', 'nc', v => { f.cuisine = v; });
     pick('#ndist', 'nd', v => { nf.maxKm = +v; });
@@ -1189,6 +1296,8 @@ async function itemForm(kind, existing, params = new URLSearchParams()) {
       <button class="chip ${kind === 'food' ? 'on' : ''}" data-kind="food">🍽️ Restaurant</button><button class="chip ${kind === 'place' ? 'on' : ''}" data-kind="place">📍 Place</button></div>` : ''}
     ${shared.mapsUrl ? '<div class="card small">📍 Added from Google Maps. Check the name, then fill in the rest.</div>' : ''}
     <label class="f">Name</label><input id="n" value="${esc(r.name)}" placeholder="${esc(K.namePh)}">
+    <div id="chainhint"></div>
+    ${existing && isChain(r) ? `<div class="card small">🔗 ${esc(r.name)} has ${spotsOf(r).length} branches. The link, location, city and address below are for the main branch${r.branchLabel ? ` (${esc(r.branchLabel)})` : ''}. Edit the other branches on the restaurant page.</div>` : ''}
     <label class="f">Google Maps link</label><input id="m" value="${esc(r.mapsUrl)}" inputmode="url" placeholder="Paste from Maps → Share → Copy link">
     <label class="f">Location (for “nearby”)</label><div id="loc"></div>
     <label class="f">City</label>
@@ -1236,6 +1345,38 @@ async function itemForm(kind, existing, params = new URLSearchParams()) {
     $('#pfd').onclick = async () => { const f = await pickFiles(true); pendingFood.push(...f); info(); };
     if (!$('#n').value) $('#n').focus();
   }
+  // Adding a restaurant whose name matches one already saved: offer to add it as another branch of that one.
+  if (!existing && kind === 'food') {
+    const saved = all_;
+    const hint = () => {
+      const m = saved.find(x => sameChain($('#n').value, x.name));
+      $('#chainhint').innerHTML = m ? `<div class="card small" style="margin-top:8px">🔗 You already saved <b>${esc(m.name)}</b>${allCities(m).length ? ` (${esc(allCities(m).join(', '))})` : ''}. Is this another branch of it?
+        <div class="row" style="margin-top:8px"><button type="button" class="btn primary grow" id="asbranch" data-id="${esc(m.id)}">Add as a branch of ${esc(m.name)}</button></div>
+        <div class="muted" style="margin-top:6px">It keeps one set of dishes, photos and notes, with this as another location. Fill in the link, location, city and address first.</div></div>` : '';
+    };
+    hint(); $('#n').addEventListener('input', hint);
+    $('#chainhint').onclick = async e => {
+      const b = e.target.closest('#asbranch'); if (!b) return;
+      const m = await get('restaurants', b.dataset.id); if (!m) return;
+      b.disabled = true;
+      const br = { id: uid(), label: labelFrom($('#n').value, m.name), city: co.canonical(cityVal()), address: $('#a').value.trim(), mapsUrl: $('#m').value.trim(), frontPhotoIds: [] };
+      if (hasLoc(r)) Object.assign(br, { lat: r.lat, lng: r.lng, locSrc: r.locSrc });
+      if (pendingFront.length) { toast('Saving photos…'); br.frontPhotoIds = await savePhotos(pendingFront, 'Front'); }
+      if (pendingFood.length) m.foodPhotoIds = [...(m.foodPhotoIds || []), ...(await savePhotos(pendingFood))];
+      const known = new Set((m.mustTry || []).map(x => x.toLowerCase()));
+      m.mustTry = [...(m.mustTry || []), ...readList($('#mt')).filter(x => !known.has(x.toLowerCase()))];
+      m.branches = [...branchesOf(m), br]; m.updated = Date.now();
+      await put('restaurants', m);
+      toast(`Added as a branch of ${m.name}`);
+      const tripId = params.get('trip'), dayId = params.get('day');
+      if (tripId && dayId) {
+        const t = await get('trips', tripId), d = t?.days.find(x => x.id === dayId);
+        if (d) { d.items.push({ id: uid(), time: '', title: '', restaurantId: m.id, branchId: br.id, notes: '' }); await put('trips', t); }
+        history.replaceState(null, '', '#/trip/' + tripId); render(); return;
+      }
+      history.replaceState(null, '', '#/r/' + m.id); render();
+    };
+  }
   $('#save').onclick = async () => {
     const name = $('#n').value.trim();
     if (!name) { toast('Give it a name first'); $('#n').focus(); return; }
@@ -1262,8 +1403,8 @@ async function itemForm(kind, existing, params = new URLSearchParams()) {
     history.replaceState(null, '', '#/r/' + r.id); render();
   };
   if (existing) $('#del').onclick = async () => {
-    if (!confirm(`Delete ${r.name} and its photos?`)) return;
-    for (const p of new Set([...fronts(r), r.frontPhotoId, ...(r.foodPhotoIds || [])])) if (p) await del('photos', p);
+    if (!confirm(`Delete ${r.name}${isChain(r) ? `, all ${spotsOf(r).length} branches,` : ''} and its photos?`)) return;
+    for (const p of new Set([...fronts(r), r.frontPhotoId, ...(r.foodPhotoIds || []), ...branchesOf(r).flatMap(b => b.frontPhotoIds || [])])) if (p) await del('photos', p);
     for (const t of await all('trips')) {
       let changed = false;
       for (const d of t.days || []) { const n = d.items.length; d.items = d.items.filter(i => i.restaurantId !== r.id); changed ||= n !== d.items.length; }
@@ -1274,6 +1415,131 @@ async function itemForm(kind, existing, params = new URLSearchParams()) {
     await del('restaurants', r.id);
     history.replaceState(null, '', K.list); render();
   };
+}
+
+// ======================================================================
+// BRANCHES: add, edit and remove the locations of a chain restaurant, or combine two saved entries into one
+// ======================================================================
+// branchId '' = the main branch (the restaurant's own location), an id = that branch, null = a new branch.
+async function editBranch(r, branchId, done) {
+  const isMain = branchId === '', old = branchId ? branchesOf(r).find(x => x.id === branchId) : null;
+  const w = isMain ? { label: r.branchLabel || '', address: r.address || '', city: r.city || '', mapsUrl: r.mapsUrl || '', lat: r.lat, lng: r.lng, locSrc: r.locSrc }
+    : old ? { ...old, frontPhotoIds: [...(old.frontPhotoIds || [])] }
+    : { id: uid(), label: '', address: '', city: r.city || '', mapsUrl: '', frontPhotoIds: [] };
+  if (!hasLoc(w)) { delete w.lat; delete w.lng; delete w.locSrc; }
+  const co = await cityOptions(w.city);
+  const pending = [], removed = [];
+  sheet(`<h2>${isMain ? 'Main branch' : old ? 'Edit branch' : 'Add a branch'}</h2>
+    <p class="small muted" style="margin-top:-6px">${esc(r.name)}${isMain ? ' · the location saved with the restaurant' : ''}</p>
+    ${!old && !isMain ? `<p class="small" style="margin:0 0 4px">Same restaurant, another location. The dishes, order list, food photos and notes stay shared.</p>
+      <p class="small" style="margin:0"><a class="link" href="#" id="bcomb">Already saved this branch as its own restaurant? Combine them</a></p>` : ''}
+    <label class="f">Branch name</label><input id="bl" value="${esc(w.label)}" placeholder="Shibuya, Airport T2, near the hotel…">
+    <label class="f">Google Maps link</label><input id="bm" value="${esc(w.mapsUrl)}" inputmode="url" placeholder="Paste from Maps → Share → Copy link">
+    <label class="f">Location (for the map and “nearby”)</label><div id="bloc"></div>
+    <label class="f">City</label><input id="bc" list="bcl" value="${esc(co.canonical(w.city))}" placeholder="Tokyo">
+    <datalist id="bcl">${co.groups.flatMap(([, cs]) => cs).map(c => `<option value="${esc(c)}">`).join('')}</datalist>
+    <label class="f">Area / address (optional)</label><input id="ba" value="${esc(w.address)}" placeholder="Near Shibuya station, B1 floor">
+    ${isMain ? '<p class="small muted">Front photos of the main branch are the ones at the top of the restaurant page.</p>'
+      : `<label class="f">Front photos of this branch (optional)</label><div class="gallery" id="bph"></div>
+      <button type="button" class="btn block" id="bphadd" style="margin-top:6px">📷 Add front photos</button>
+      <p class="small muted" style="margin:6px 0 0">Without its own photos, a branch shows the restaurant’s main front photos.</p>`}
+    <div class="row" style="margin-top:16px">${old ? '<button class="btn danger" id="bdel">Remove branch</button>' : ''}<span class="grow"></span><button class="btn primary" id="bsave">Save</button></div>`,
+    (el, close) => {
+      const drawLoc = () => locationBlock($('#bloc', el), w, () => [r.name, $('#bl', el).value.trim(), $('#bc', el).value.trim()].filter(Boolean).join(', '));
+      drawLoc();
+      $('#bm', el).oninput = () => { const c = coordsFromText($('#bm', el).value); if (c && !(hasLoc(w) && w.locSrc !== 'link')) { Object.assign(w, c, { locSrc: 'link' }); drawLoc(); } };
+      const drawPhotos = () => {
+        const box = $('#bph', el); if (!box) return;
+        box.innerHTML = w.frontPhotoIds.map((p, i) => `<div class="g"><img data-pid="${esc(p)}" alt=""><button type="button" class="x" data-rm="s${i}" aria-label="Remove photo">✕</button></div>`).join('') +
+          pending.map((f, i) => `<div class="g"><img src="${f.url}" alt=""><button type="button" class="x" data-rm="p${i}" aria-label="Remove photo">✕</button></div>`).join('');
+        hydrateImgs(box);
+      };
+      drawPhotos();
+      $('#bph', el) && ($('#bph', el).onclick = e => {
+        const b = e.target.closest('[data-rm]'); if (!b) return;
+        const i = +b.dataset.rm.slice(1);
+        if (b.dataset.rm[0] === 's') removed.push(...w.frontPhotoIds.splice(i, 1)); else pending.splice(i, 1);
+        drawPhotos();
+      });
+      $('#bphadd', el) && ($('#bphadd', el).onclick = async () => { for (const f of await pickFiles(true)) pending.push({ f, url: URL.createObjectURL(f) }); drawPhotos(); });
+      $('#bcomb', el) && ($('#bcomb', el).onclick = e => { e.preventDefault(); close(); combineSheet(r, done); });
+      $('#bsave', el).onclick = async () => {
+        const label = $('#bl', el).value.trim(), city = co.canonical($('#bc', el).value), address = $('#ba', el).value.trim(), mapsUrl = $('#bm', el).value.trim();
+        if (!isMain && !label && !address && !mapsUrl && !hasLoc(w)) { toast('Give the branch a name or a location'); $('#bl', el).focus(); return; }
+        $('#bsave', el).disabled = true;
+        const loc = hasLoc(w) ? { lat: w.lat, lng: w.lng, locSrc: w.locSrc } : null;
+        if (isMain) {
+          Object.assign(r, { branchLabel: label, city, address, mapsUrl });
+          if (loc) Object.assign(r, loc); else { delete r.lat; delete r.lng; delete r.locSrc; }
+        } else {
+          if (pending.length) { toast('Saving photos…'); w.frontPhotoIds.push(...(await savePhotos(pending.map(p => p.f), 'Front'))); }
+          for (const p of removed) await del('photos', p);
+          const b = { id: w.id, label, city, address, mapsUrl, frontPhotoIds: w.frontPhotoIds, ...(loc || {}) };
+          r.branches = old ? branchesOf(r).map(x => x.id === b.id ? b : x) : [...branchesOf(r), b];
+        }
+        r.updated = Date.now();
+        await put('restaurants', r); close(); toast(old || isMain ? 'Branch saved' : 'Branch added'); done && done();
+      };
+      if (old) $('#bdel', el).onclick = async () => {
+        if (!confirm(`Remove the ${branchText(spotOf(r, old.id))} branch? Trip plans that use it will point to the main branch.`)) return;
+        for (const p of old.frontPhotoIds || []) await del('photos', p);
+        r.branches = branchesOf(r).filter(x => x.id !== old.id); r.updated = Date.now();
+        await put('restaurants', r); close(); done && done();
+      };
+      if (!old && !isMain) $('#bl', el).focus();
+    });
+}
+
+// Pick another saved restaurant to fold into this one as a branch (for a chain saved twice by accident).
+async function combineSheet(r, done) {
+  const others = ofKind(await all('restaurants'), 'food').filter(x => x.id !== r.id)
+    .sort((a, b) => sameChain(b.name, r.name) - sameChain(a.name, r.name) || a.name.localeCompare(b.name));
+  sheet(`<h2>Combine with ${esc(r.name)}</h2>
+    <p class="small muted" style="margin-top:-6px">Pick the restaurant that is really another branch of ${esc(r.name)}. Its locations become branches here, and its dishes, order list, food photos, notes, trip plans and spending move over too.</p>
+    ${others.length ? `<ul class="list" id="cl">${others.map(x => `<li data-id="${esc(x.id)}" style="cursor:pointer"><div class="grow"><b>${esc(x.name)}</b>${sameChain(x.name, r.name) ? ' <span class="tag">Looks the same</span>' : ''}
+      <div class="small muted">${esc([x.cuisine, ...allCities(x)].filter(Boolean).join(' · '))}${isChain(x) ? ` · ${spotsOf(x).length} branches` : ''}</div></div></li>`).join('')}</ul>`
+      : '<p class="muted small">No other restaurants saved yet.</p>'}`,
+    (el, close) => {
+      $('#cl', el) && ($('#cl', el).onclick = async e => {
+        const li = e.target.closest('li[data-id]'); if (!li) return;
+        const o = others.find(x => x.id === li.dataset.id);
+        if (!confirm(`Make ${o.name} a branch of ${r.name}? ${o.name} won’t be a separate restaurant any more.`)) return;
+        await combineInto(r, o); close(); toast(`${o.name} is now a branch`); done && done();
+      });
+    });
+}
+
+// Moves restaurant o into r as branches, merging the shared details, then deletes o.
+async function combineInto(r, o) {
+  const idMap = {};
+  const newBranches = spotsOf(o).map(s => {
+    const id = uid(); idMap[s.branchId] = id;
+    const own = s.branchId ? (branchesOf(o).find(b => b.id === s.branchId).frontPhotoIds || []) : fronts(o);
+    const b = { id, label: s.branchName || (s.branchId ? '' : labelFrom(o.name, r.name)), city: s.city || '', address: s.address || '', mapsUrl: s.mapsUrl || '', frontPhotoIds: [...own] };
+    if (hasLoc(s)) Object.assign(b, { lat: s.lat, lng: s.lng, locSrc: s.locSrc });
+    return b;
+  });
+  const uniq = a => [...new Map(a.map(x => [String(typeof x === 'string' ? x : x.text).toLowerCase(), x])).values()];
+  Object.assign(r, {
+    branches: [...branchesOf(r), ...newBranches],
+    mustTry: uniq([...(r.mustTry || []), ...(o.mustTry || [])]),
+    toOrder: uniq([...(r.toOrder || []), ...(o.toOrder || [])]),
+    tags: uniq([...(r.tags || []), ...(o.tags || [])]),
+    meals: [...new Set([...(r.meals || []), ...(o.meals || [])])],
+    foodPhotoIds: [...(r.foodPhotoIds || []), ...(o.foodPhotoIds || [])],
+    cuisine: r.cuisine || o.cuisine || '', price: r.price || o.price || 0,
+    rating: Math.max(r.rating || 0, o.rating || 0), visited: !!(r.visited || o.visited),
+    notes: [r.notes, o.notes && o.notes !== r.notes ? `From ${o.name}: ${o.notes}` : ''].filter(Boolean).join('\n\n'),
+    updated: Date.now(),
+  });
+  await put('restaurants', r);
+  for (const t of await all('trips')) {
+    let changed = false;
+    for (const d of t.days || []) for (const it of d.items) if (it.restaurantId === o.id) { it.restaurantId = r.id; it.branchId = idMap[it.branchId || ''] || idMap['']; changed = true; }
+    for (const e of t.expenses || []) if (e.restaurantId === o.id) { e.restaurantId = r.id; changed = true; }
+    if (changed) await put('trips', t);
+  }
+  await del('restaurants', o.id);
 }
 
 // ======================================================================
@@ -1302,12 +1568,16 @@ const saveMapState = () => { try { localStorage.setItem('mapState', JSON.stringi
 
 route(/^#\/map(?:\?(.*))?$/, async qs => {
   setTab('map'); setHeader('Map');
-  const params = new URLSearchParams(qs || ''), want = params.get('trip'), focusId = params.get('focus');
+  // focus=<id> highlights every branch of that restaurant; &b=<branch id> (or b=main) just one of them.
+  const params = new URLSearchParams(qs || ''), want = params.get('trip'), focusId = params.get('focus'), focusB = params.get('b');
   if (want) { Object.assign(mapState, { trip: want, city: '' }); saveMapState(); history.replaceState(null, '', '#/map'); }
   const [everything, trips] = await Promise.all([all('restaurants'), all('trips')]);
+  // Each branch of a chain is its own pin.
+  const allSpots = everything.flatMap(spotsOf);
   trips.sort((a, b) => (b.start || '').localeCompare(a.start || ''));
   const tripOf = {};
-  for (const t of trips) for (const d of t.days || []) for (const it of d.items) if (it.restaurantId) (tripOf[it.restaurantId] ||= new Set()).add(t.id);
+  for (const t of trips) for (const d of t.days || []) for (const it of d.items) if (it.restaurantId) (tripOf[itemKey(it)] ||= new Set()).add(t.id);
+  const isFocus = r => r.id === focusId && (!focusB || (focusB === 'main' ? !r.branchId : r.branchId === focusB));
   const tripCities = Object.fromEntries(trips.map(t => [t.id, new Set(tripStops(t).map(s => s.city.toLowerCase()))]));
   if (mapState.trip && !tripCities[mapState.trip]) mapState.trip = '';
 
@@ -1333,13 +1603,14 @@ route(/^#\/map(?:\?(.*))?$/, async qs => {
   const pin = (r, focus) => {
     const k = kindOf(r);
     return L.divIcon({ className: '', iconSize: [34, 34], iconAnchor: [17, 17], popupAnchor: [0, -16],
-      html: `<div class="pin ${k}${r.visited && !focus ? ' seen' : ''}${focus ? ' focus' : ''}">${k === 'food' ? '🍽️' : chipIcon(r)}</div>` });
+      html: `<div class="pin ${k}${r.visited && !focus ? ' seen' : ''}${focus ? ' focus' : ''}">${k === 'food' ? '🍽️' : chipIcon(r)}${isChain(r) ? '<i class="chain">🔗</i>' : ''}</div>` });
   };
   const popup = r => {
     const k = kindOf(r), d = document.createElement('div'); d.className = 'mpop';
     const pid = r.frontPhotoId || r.foodPhotoIds?.[0];
     d.innerHTML = `${pid ? `<img data-pid="${esc(pid)}" alt="">` : ''}
       <b>${esc(r.name)}</b> ${r.visited ? '✅' : ''}
+      ${isChain(r) ? `<div class="small">🔗 ${esc(branchText(r))} · 1 of ${spotsOf(r).length} branches</div>` : ''}
       <div class="small muted">${k === 'food' ? 'Restaurant' : esc(chipNames(r)[0] || 'Place')}${r.city ? ' · ' + esc(r.city) : ''} ${stars(r.rating)}</div>
       <div class="row" style="margin-top:8px;gap:6px"><a class="btn primary" href="#/r/${esc(r.id)}">Open</a><a class="btn" href="${esc(navHref(r))}" target="_blank" rel="noopener">🧭 Go</a></div>`;
     hydrateImgs(d);
@@ -1353,8 +1624,8 @@ route(/^#\/map(?:\?(.*))?$/, async qs => {
     layer.clearLayers(); focusMarker = null;
     const z = map.getZoom(), groups = [];
     for (const r of pins) {
-      if (r.id === focusId) {
-        focusMarker = L.marker([r.lat, r.lng], { icon: pin(r, true), title: r.name, zIndexOffset: 1000 }).bindPopup(() => popup(r), { minWidth: 200, maxWidth: 240 }).addTo(layer);
+      if (isFocus(r)) {
+        focusMarker = L.marker([r.lat, r.lng], { icon: pin(r, true), title: r.name + (isChain(r) ? ' · ' + branchText(r) : ''), zIndexOffset: 1000 }).bindPopup(() => popup(r), { minWidth: 200, maxWidth: 240 }).addTo(layer);
         continue;
       }
       const pt = map.project([r.lat, r.lng], z);
@@ -1364,7 +1635,7 @@ route(/^#\/map(?:\?(.*))?$/, async qs => {
     for (const { items } of groups) {
       if (items.length === 1) {
         const r = items[0];
-        L.marker([r.lat, r.lng], { icon: pin(r), title: r.name }).bindPopup(() => popup(r), { minWidth: 200, maxWidth: 240 }).addTo(layer);
+        L.marker([r.lat, r.lng], { icon: pin(r), title: r.name + (isChain(r) ? ' · ' + branchText(r) : '') }).bindPopup(() => popup(r), { minWidth: 200, maxWidth: 240 }).addTo(layer);
         continue;
       }
       const kinds = new Set(items.map(kindOf)), b = L.latLngBounds(items.map(r => [r.lat, r.lng]));
@@ -1378,8 +1649,8 @@ route(/^#\/map(?:\?(.*))?$/, async qs => {
   let first = true;
   const draw = () => {
     saveMapState();
-    const ofShow = everything.filter(r => mapState.show === 'all' || kindOf(r) === mapState.show);
-    const inTrip = ofShow.filter(r => !mapState.trip || tripOf[r.id]?.has(mapState.trip) || tripCities[mapState.trip].has((r.city || '').toLowerCase()));
+    const ofShow = allSpots.filter(r => mapState.show === 'all' || kindOf(r) === mapState.show);
+    const inTrip = ofShow.filter(r => !mapState.trip || tripOf[spotKey(r)]?.has(mapState.trip) || tripCities[mapState.trip].has((r.city || '').toLowerCase()));
     const cities = [...new Map(inTrip.filter(r => r.city).map(r => [r.city.toLowerCase(), r.city.trim()])).values()].sort();
     if (mapState.city && !cities.some(c => c.toLowerCase() === mapState.city.toLowerCase())) mapState.city = '';
     $('#mcity').innerHTML = cities.length > 1 ? `<button class="chip ${!mapState.city ? 'on' : ''}" data-city="">All cities</button>` +
@@ -1389,31 +1660,33 @@ route(/^#\/map(?:\?(.*))?$/, async qs => {
     pins = onMap; placePins();
     if (onMap.length) map.fitBounds(L.latLngBounds(onMap.map(r => [r.lat, r.lng])).pad(0.15), { maxZoom: 15, animate: !first });
     first = false;
-    const food = onMap.filter(r => kindOf(r) === 'food').length, places = onMap.length - food;
+    const foodPins = onMap.filter(r => kindOf(r) === 'food'), food = new Set(foodPins.map(r => r.id)).size, places = onMap.length - foodPins.length;
+    const extra = foodPins.length > food ? ` (${foodPins.length} locations)` : '';
     $('#mcount').innerHTML = `<span class="grow">${!everything.length ? 'Nothing saved yet. Add restaurants and places, and they’ll appear here.'
       : !onMap.length ? 'Nothing to show on the map for these filters.'
-      : [food && `🍽️ ${food} restaurant${food === 1 ? '' : 's'}`, places && `📍 ${places} place${places === 1 ? '' : 's'}`].filter(Boolean).join(' · ')}</span>
+      : [food && `🍽️ ${food} restaurant${food === 1 ? '' : 's'}${extra}`, places && `📍 ${places} place${places === 1 ? '' : 's'}`].filter(Boolean).join(' · ')}</span>
       ${missing.length ? `<a class="link" href="#" id="mmiss">${missing.length} without a location</a>` : ''}`;
     $('#mmiss') && ($('#mmiss').onclick = e => {
       e.preventDefault();
       sheet(`<h2>Not on the map yet</h2><p class="small muted">These don’t have a location saved. Open one, tap ✏️, then use “Look up by name” or “Paste coordinates”, and it will appear on the map.</p>
-        <ul class="list">${missing.map(r => `<li><span>${kindOf(r) === 'food' ? '🍽️' : chipIcon(r)}</span><a class="link grow" href="#/r/${esc(r.id)}">${esc(r.name)}</a><span class="small muted">${esc(r.city || '')}</span></li>`).join('')}</ul>`,
+        <ul class="list">${missing.map(r => `<li><span>${kindOf(r) === 'food' ? '🍽️' : chipIcon(r)}</span><a class="link grow" href="#/r/${esc(r.id)}">${esc(r.name)}${isChain(r) ? ` <span class="small muted">· ${esc(branchText(r))}</span>` : ''}</a><span class="small muted">${esc(r.city || '')}</span></li>`).join('')}</ul>`,
         (el, close) => el.onclick = e => { if (e.target.closest('a')) close(); });
     });
   };
   draw();
-  const focused = focusId && everything.find(r => r.id === focusId && hasLoc(r));
-  if (focused) {
-    // If the current filters hide this spot, clear them so it shows.
-    if (!pins.includes(focused)) {
+  const focused = focusId ? allSpots.filter(r => isFocus(r) && hasLoc(r)) : [];
+  if (focused.length) {
+    // If the current filters hide any of these spots, clear them so they show.
+    if (focused.some(r => !pins.includes(r))) {
       Object.assign(mapState, { show: 'all', trip: '', city: '' });
       document.querySelectorAll('#mshow .chip').forEach(x => x.classList.toggle('on', x.dataset.show === 'all'));
       $('#mtrip').value = '';
       draw();
     }
-    map.setView([focused.lat, focused.lng], 16, { animate: false });
+    if (focused.length === 1) map.setView([focused[0].lat, focused[0].lng], 16, { animate: false });
+    else map.fitBounds(L.latLngBounds(focused.map(r => [r.lat, r.lng])).pad(0.2), { maxZoom: 16, animate: false });
     placePins();
-    focusMarker && focusMarker.openPopup();
+    focused.length === 1 && focusMarker && focusMarker.openPopup();
   }
   $('#mshow').onclick = e => { const c = e.target.closest('[data-show]'); if (!c) return; mapState.show = c.dataset.show; document.querySelectorAll('#mshow .chip').forEach(x => x.classList.toggle('on', x === c)); draw(); };
   $('#mtrip').onchange = e => { mapState.trip = e.target.value; mapState.city = ''; draw(); };
@@ -1445,7 +1718,7 @@ function dayStops(d, rest) {
   const items = [...d.items].sort((a, b) => (a.time || '99').localeCompare(b.time || '99'));
   const on = [], off = [];
   for (const it of items) {
-    const r = it.restaurantId && rest[it.restaurantId];
+    const r = it.restaurantId && rest[it.restaurantId] && spotOf(rest[it.restaurantId], it.branchId);
     if (r && hasLoc(r)) on.push({ it, r }); else if (r || it.title || it.place) off.push({ it, r });
   }
   return { on, off };
@@ -1468,7 +1741,7 @@ route(/^#\/day\/([^/]+)\/([^/]+)$/, async (tid, did) => {
     <div class="card" style="margin-top:10px">
       ${!on.length ? '<p class="muted small" style="margin:0">None of this day’s stops have a location yet. Add restaurants or places with a location to the day to see the route.</p>' : ''}
       ${on.map((s, i) => `${i ? `<div class="leg small muted">${legs[i - 1] <= 3 ? '🚶' : '🚕'} ${fmtDist(legs[i - 1])}</div>` : ''}
-        <a class="stopline" href="#/r/${esc(s.r.id)}"><span class="num ${kindOf(s.r)}">${i + 1}</span><span class="grow"><b>${esc(s.r.name)}</b>${s.it.time ? ` <span class="small muted">${esc(s.it.time)}</span>` : ''}</span></a>`).join('')}
+        <a class="stopline" href="#/r/${esc(s.r.id)}"><span class="num ${kindOf(s.r)}">${i + 1}</span><span class="grow"><b>${esc(s.r.name)}</b>${isChain(s.r) ? ` <span class="small muted">· ${esc(branchText(s.r))}</span>` : ''}${s.it.time ? ` <span class="small muted">${esc(s.it.time)}</span>` : ''}</span></a>`).join('')}
     </div>
     ${off.length ? `<p class="small muted">Not on the map (no saved location): ${off.map(s => esc(s.r ? s.r.name : s.it.title || s.it.place)).join(', ')}</p>` : ''}
     <p class="small muted">Walking times are estimates from straight-line distance. Google Maps gives the exact route.</p>`;
@@ -1532,7 +1805,7 @@ route(/^#\/settings$/, async () => {
       <div class="small" id="tilesinfo">Checking…</div>
       <button class="btn" id="tilesclear" style="margin-top:8px">Clear saved map</button></div>
     <div class="card"><b>Install on your phone</b><p class="small muted">In Chrome, tap ⋮ then "Add to Home screen" (or "Install app"). After that, open Wayfare from its icon; it works with no internet. Once installed, you can tap Share on any place in Google Maps and choose Wayfare to save it.</p></div>
-    <p class="small muted" style="text-align:center">Wayfare v0.17 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
+    <p class="small muted" style="text-align:center">Wayfare v0.18 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
   (async () => {
     try {
       const c = await caches.open('wayfare-tiles'), n = (await c.keys()).length;

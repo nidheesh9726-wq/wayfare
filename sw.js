@@ -1,5 +1,5 @@
 // Caches the app so it opens with no internet. Bump VERSION when files change.
-const VERSION = 'wayfare-v17';
+const VERSION = 'wayfare-v18';
 // Street-map squares you have looked at are kept here so those areas work offline.
 // OpenStreetMap allows keeping viewed tiles but not downloading areas in advance.
 const TILES = 'wayfare-tiles', TILE_MAX = 4000, FRESH = 7 * 864e5;
