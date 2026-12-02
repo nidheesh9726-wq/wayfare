@@ -447,7 +447,8 @@ route(/^#\/trip\/([^/]+)$/, async id => {
     const items = [...d.items].sort((a, b) => (a.time || '99').localeCompare(b.time || '99'));
     return head + `<section class="card day" id="d-${d.id}">
       <div class="row"><div class="grow"><h3>Day ${i + 1} · ${fmtDate(d.date)} ${d.date === today ? '<span class="tag">Today</span>' : ''}</h3>
-      <div class="muted small">${esc(d.title || '')}</div></div>
+      <div class="muted small">${esc(d.title || '')}</div>
+      ${dayStops(d, rest).on.length ? `<a class="link small" href="#/day/${esc(t.id)}/${esc(d.id)}">🗺️ Route on map (${dayStops(d, rest).on.length} stop${dayStops(d, rest).on.length === 1 ? '' : 's'})</a>` : ''}</div>
       <button class="btn icon" data-dayedit="${d.id}" aria-label="Rename day">✏️</button></div>
       ${items.map(it => {
         const r = it.restaurantId && rest[it.restaurantId];
@@ -968,6 +969,12 @@ function loadLeaflet() {
     document.head.append(s);
   });
 }
+// The street map background. Warns once if it can't load (no internet).
+function osmLayer(L) {
+  let warned = false;
+  return L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' })
+    .on('tileerror', () => { if (!warned) { warned = true; toast('The map background needs internet. Your pins still show.'); } });
+}
 const mapState = { show: 'all', trip: '', city: '' };
 try { Object.assign(mapState, JSON.parse(localStorage.getItem('mapState') || '{}')); } catch {}
 const saveMapState = () => { try { localStorage.setItem('mapState', JSON.stringify(mapState)); } catch {} };
@@ -998,10 +1005,7 @@ route(/^#\/map(?:\?(.*))?$/, async qs => {
   const fit = () => { const el = $('#map'); if (!el) return; const top = el.getBoundingClientRect().top + window.scrollY; el.style.height = Math.max(280, window.innerHeight - top - 84) + 'px'; };
   fit();
   const map = L.map('map', { zoomControl: true, worldCopyJump: true }).setView([20, 0], 2);
-  let warned = false;
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' })
-    .on('tileerror', () => { if (!warned) { warned = true; toast('The map background needs internet. Your pins still show.'); } })
-    .addTo(map);
+  osmLayer(L).addTo(map);
   const layer = L.layerGroup().addTo(map);
   onMapResize = () => { if ($('#map')) { fit(); map.invalidateSize(); } };
 
@@ -1105,6 +1109,62 @@ route(/^#\/map(?:\?(.*))?$/, async qs => {
 });
 
 // ======================================================================
+// DAY ROUTE: one day's stops on the map, in order, with walking estimates
+// ======================================================================
+// Same estimate as fmtDist: streets ~30% longer than a straight line, ~80 m a minute.
+const walkMins = km => Math.max(1, Math.round(km * 1.3 / 0.08));
+const fmtMins = m => m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ' ' + (m % 60) + ' min' : ''}`;
+function walkRouteHref(stops) {
+  const pt = r => `${r.lat},${r.lng}`;
+  const mid = stops.slice(1, -1).map(pt).join('|');
+  return 'https://www.google.com/maps/dir/?api=1&origin=' + encodeURIComponent(pt(stops[0])) + '&destination=' + encodeURIComponent(pt(stops[stops.length - 1])) +
+    (mid ? '&waypoints=' + encodeURIComponent(mid) : '') + '&travelmode=walking';
+}
+function dayStops(d, rest) {
+  const items = [...d.items].sort((a, b) => (a.time || '99').localeCompare(b.time || '99'));
+  const on = [], off = [];
+  for (const it of items) {
+    const r = it.restaurantId && rest[it.restaurantId];
+    if (r && hasLoc(r)) on.push({ it, r }); else if (r || it.title || it.place) off.push({ it, r });
+  }
+  return { on, off };
+}
+
+route(/^#\/day\/([^/]+)\/([^/]+)$/, async (tid, did) => {
+  setTab('trips');
+  const t = await get('trips', tid), d = t && (t.days || []).find(x => x.id === did);
+  if (!d) return (location.hash = '#/trips');
+  const n = t.days.indexOf(d) + 1;
+  setHeader(`Day ${n} · ${fmtDate(d.date)}`, { back: true });
+  const rest = Object.fromEntries((await all('restaurants')).map(r => [r.id, r]));
+  const { on, off } = dayStops(d, rest);
+  const legs = on.slice(1).map((s, i) => distKm(on[i].r, s.r));
+  const totalKm = legs.reduce((a, b) => a + b, 0);
+  app.innerHTML = `
+    ${on.length > 1 ? `<p class="small muted" style="margin:0 0 6px">🚶 ${totalKm < 1 ? Math.round(totalKm * 100) * 10 + ' m' : totalKm.toFixed(1) + ' km'} in total · about ${fmtMins(walkMins(totalKm))} on foot</p>` : ''}
+    <div class="mapwrap"><div id="map"></div></div>
+    ${on.length > 1 ? `<a class="btn primary block" style="margin-top:10px" href="${esc(walkRouteHref(on.map(s => s.r)))}" target="_blank" rel="noopener">🧭 Walk this route in Google Maps</a>` : ''}
+    <div class="card" style="margin-top:10px">
+      ${!on.length ? '<p class="muted small" style="margin:0">None of this day’s stops have a location yet. Add restaurants or places with a location to the day to see the route.</p>' : ''}
+      ${on.map((s, i) => `${i ? `<div class="leg small muted">${legs[i - 1] <= 3 ? '🚶' : '🚕'} ${fmtDist(legs[i - 1])}</div>` : ''}
+        <a class="stopline" href="#/r/${esc(s.r.id)}"><span class="num ${kindOf(s.r)}">${i + 1}</span><span class="grow"><b>${esc(s.r.name)}</b>${s.it.time ? ` <span class="small muted">${esc(s.it.time)}</span>` : ''}</span></a>`).join('')}
+    </div>
+    ${off.length ? `<p class="small muted">Not on the map (no saved location): ${off.map(s => esc(s.r ? s.r.name : s.it.title || s.it.place)).join(', ')}</p>` : ''}
+    <p class="small muted">Walking times are estimates from straight-line distance. Google Maps gives the exact route.</p>`;
+  let L;
+  try { L = await loadLeaflet(); } catch (e) { $('#map').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  if (!$('#map')) return;
+  $('#map').style.height = Math.max(260, Math.round(window.innerHeight * 0.45)) + 'px';
+  const map = L.map('map').setView(on.length ? [on[0].r.lat, on[0].r.lng] : [20, 0], on.length ? 15 : 2);
+  osmLayer(L).addTo(map);
+  if (on.length > 1) L.polyline(on.map(s => [s.r.lat, s.r.lng]), { color: '#0f766e', weight: 4, opacity: .8, dashArray: '8 8' }).addTo(map);
+  on.forEach((s, i) => L.marker([s.r.lat, s.r.lng], { title: s.r.name, zIndexOffset: 100 - i,
+    icon: L.divIcon({ className: '', iconSize: [32, 32], iconAnchor: [16, 16], html: `<div class="num ${kindOf(s.r)} onmap">${i + 1}</div>` }) })
+    .bindTooltip(`${i + 1}. ${esc(s.r.name)}`).on('click', () => (location.hash = '#/r/' + s.r.id)).addTo(map));
+  if (on.length > 1) map.fitBounds(L.latLngBounds(on.map(s => [s.r.lat, s.r.lng])).pad(0.2), { maxZoom: 16 });
+});
+
+// ======================================================================
 // BACKUP / SETTINGS
 // ======================================================================
 const blobToDataURL = b => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });
@@ -1126,7 +1186,7 @@ route(/^#\/settings$/, async () => {
     <div class="card"><b>Restore</b><p class="small muted">Load a backup file. Matching items are updated; nothing else is deleted.</p>
       <button class="btn block" id="imp">⬆️ Restore from file</button></div>
     <div class="card"><b>Install on your phone</b><p class="small muted">In Chrome, tap ⋮ then "Add to Home screen" (or "Install app"). After that, open Wayfare from its icon; it works with no internet. Once installed, you can tap Share on any place in Google Maps and choose Wayfare to save it.</p></div>
-    <p class="small muted" style="text-align:center">Wayfare v0.15 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
+    <p class="small muted" style="text-align:center">Wayfare v0.16 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
   $('#upd').onclick = async e => {
     e.preventDefault();
     if (!window.swReg) { toast('Updates aren’t available here'); return; }
