@@ -1,6 +1,6 @@
 // Caches the app so it opens with no internet. Bump VERSION when files change.
-const VERSION = 'wayfare-v12';
-const FILES = ['./', './index.html', './app.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
+const VERSION = 'wayfare-v13';
+const FILES = ['./', './index.html', './app.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './vendor/leaflet/leaflet.js', './vendor/leaflet/leaflet.css'];
 // cache: 'reload' skips the phone's web cache, so a new version never stores an older copy of a file.
 self.addEventListener('install', e => { e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' }))))); self.skipWaiting(); });
 self.addEventListener('activate', e => {

@@ -387,7 +387,7 @@ route(/^#\/trip\/([^/]+)$/, async id => {
   if (!t) return (location.hash = '#/trips');
   if (repairDays(t)) await put('trips', t);
   const rest = Object.fromEntries((await all('restaurants')).map(r => [r.id, r]));
-  setHeader(t.name, { back: true, actions: '<button class="btn icon" id="edt" aria-label="Edit trip">✏️</button>' });
+  setHeader(t.name, { back: true, actions: `<a class="btn icon" href="#/map?trip=${esc(t.id)}" aria-label="Show this trip on the map">🧭</a> <button class="btn icon" id="edt" aria-label="Edit trip">✏️</button>` });
   $('#edt').onclick = () => editTrip(t);
   const today = todayISO();
   if (!t.days.length) {
@@ -906,6 +906,138 @@ async function itemForm(kind, existing, params = new URLSearchParams()) {
 }
 
 // ======================================================================
+// MAP: every saved restaurant and place with a location, as pins
+// ======================================================================
+let leafletP, onMapResize = () => {};
+window.addEventListener('resize', () => onMapResize());
+// Leaflet (the map library) is only loaded the first time the map is opened.
+function loadLeaflet() {
+  return leafletP ||= new Promise((res, rej) => {
+    const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = 'vendor/leaflet/leaflet.css'; document.head.append(css);
+    const s = document.createElement('script'); s.src = 'vendor/leaflet/leaflet.js';
+    s.onload = () => res(window.L); s.onerror = () => { leafletP = null; rej(new Error('Couldn’t load the map')); };
+    document.head.append(s);
+  });
+}
+const mapState = { show: 'all', trip: '', city: '' };
+try { Object.assign(mapState, JSON.parse(localStorage.getItem('mapState') || '{}')); } catch {}
+const saveMapState = () => { try { localStorage.setItem('mapState', JSON.stringify(mapState)); } catch {} };
+
+route(/^#\/map(?:\?(.*))?$/, async qs => {
+  setTab('map'); setHeader('Map');
+  const want = new URLSearchParams(qs || '').get('trip');
+  if (want) { Object.assign(mapState, { trip: want, city: '' }); saveMapState(); history.replaceState(null, '', '#/map'); }
+  const [everything, trips] = await Promise.all([all('restaurants'), all('trips')]);
+  trips.sort((a, b) => (b.start || '').localeCompare(a.start || ''));
+  const tripOf = {};
+  for (const t of trips) for (const d of t.days || []) for (const it of d.items) if (it.restaurantId) (tripOf[it.restaurantId] ||= new Set()).add(t.id);
+  const tripCities = Object.fromEntries(trips.map(t => [t.id, new Set(tripStops(t).map(s => s.city.toLowerCase()))]));
+  if (mapState.trip && !tripCities[mapState.trip]) mapState.trip = '';
+
+  app.innerHTML = `
+    <div class="chips" id="mshow">
+      ${[['all', 'Everything'], ['food', '🍽️ Restaurants'], ['place', '📍 Places']].map(([v, l]) => `<button class="chip ${mapState.show === v ? 'on' : ''}" data-show="${v}">${l}</button>`).join('')}
+    </div>
+    <select id="mtrip" style="margin-top:4px"><option value="">Any trip</option>${trips.map(t => `<option value="${t.id}" ${mapState.trip === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>
+    <div class="chips" id="mcity" style="margin-top:4px"></div>
+    <p class="small muted row" id="mcount" style="margin:6px 0 0"></p>
+    <div class="mapwrap"><div id="map"></div><button class="btn icon mapme" id="mme" aria-label="Show where I am">◎</button></div>`;
+
+  let L;
+  try { L = await loadLeaflet(); } catch (e) { $('#map').innerHTML = `<div class="empty">${esc(e.message)}. Check your internet and try again.</div>`; return; }
+  if (!$('#map')) return; // moved to another page while loading
+  const fit = () => { const el = $('#map'); if (!el) return; const top = el.getBoundingClientRect().top + window.scrollY; el.style.height = Math.max(280, window.innerHeight - top - 84) + 'px'; };
+  fit();
+  const map = L.map('map', { zoomControl: true, worldCopyJump: true }).setView([20, 0], 2);
+  let warned = false;
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' })
+    .on('tileerror', () => { if (!warned) { warned = true; toast('The map background needs internet. Your pins still show.'); } })
+    .addTo(map);
+  const layer = L.layerGroup().addTo(map);
+  onMapResize = () => { if ($('#map')) { fit(); map.invalidateSize(); } };
+
+  const pin = r => {
+    const k = kindOf(r);
+    return L.divIcon({ className: '', iconSize: [34, 34], iconAnchor: [17, 17], popupAnchor: [0, -16],
+      html: `<div class="pin ${k}${r.visited ? ' seen' : ''}">${k === 'food' ? '🍽️' : chipIcon(r)}</div>` });
+  };
+  const popup = r => {
+    const k = kindOf(r), d = document.createElement('div'); d.className = 'mpop';
+    const pid = r.frontPhotoId || r.foodPhotoIds?.[0];
+    d.innerHTML = `${pid ? `<img data-pid="${esc(pid)}" alt="">` : ''}
+      <b>${esc(r.name)}</b> ${r.visited ? '✅' : ''}
+      <div class="small muted">${k === 'food' ? 'Restaurant' : esc(chipNames(r)[0] || 'Place')}${r.city ? ' · ' + esc(r.city) : ''} ${stars(r.rating)}</div>
+      <div class="row" style="margin-top:8px;gap:6px"><a class="btn primary" href="#/r/${esc(r.id)}">Open</a><a class="btn" href="${esc(navHref(r))}" target="_blank" rel="noopener">🧭 Go</a></div>`;
+    hydrateImgs(d);
+    return d;
+  };
+
+  // Pins that would sit on top of each other are shown as one numbered bubble; tap it to zoom in.
+  let pins = [];
+  const placePins = () => {
+    layer.clearLayers();
+    const z = map.getZoom(), groups = [];
+    for (const r of pins) {
+      const pt = map.project([r.lat, r.lng], z);
+      const g = z < 17 && groups.find(g => g.pt.distanceTo(pt) < 36);
+      if (g) g.items.push(r); else groups.push({ pt, items: [r] });
+    }
+    for (const { items } of groups) {
+      if (items.length === 1) {
+        const r = items[0];
+        L.marker([r.lat, r.lng], { icon: pin(r), title: r.name }).bindPopup(() => popup(r), { minWidth: 200, maxWidth: 240 }).addTo(layer);
+        continue;
+      }
+      const kinds = new Set(items.map(kindOf)), b = L.latLngBounds(items.map(r => [r.lat, r.lng]));
+      L.marker(b.getCenter(), { title: items.length + ' saved here', icon: L.divIcon({ className: '', iconSize: [40, 40], iconAnchor: [20, 20],
+        html: `<div class="pin group ${kinds.size === 1 ? [...kinds][0] : 'mixed'}">${items.length}</div>` }) })
+        .on('click', () => map.fitBounds(b.pad(0.3), { maxZoom: 18 })).addTo(layer);
+    }
+  };
+  map.on('zoomend', placePins);
+
+  let first = true;
+  const draw = () => {
+    saveMapState();
+    const ofShow = everything.filter(r => mapState.show === 'all' || kindOf(r) === mapState.show);
+    const inTrip = ofShow.filter(r => !mapState.trip || tripOf[r.id]?.has(mapState.trip) || tripCities[mapState.trip].has((r.city || '').toLowerCase()));
+    const cities = [...new Map(inTrip.filter(r => r.city).map(r => [r.city.toLowerCase(), r.city.trim()])).values()].sort();
+    if (mapState.city && !cities.some(c => c.toLowerCase() === mapState.city.toLowerCase())) mapState.city = '';
+    $('#mcity').innerHTML = cities.length > 1 ? `<button class="chip ${!mapState.city ? 'on' : ''}" data-city="">All cities</button>` +
+      cities.map(c => `<button class="chip ${mapState.city.toLowerCase() === c.toLowerCase() ? 'on' : ''}" data-city="${esc(c)}">${esc(c)}</button>`).join('') : '';
+    const shown = inTrip.filter(r => !mapState.city || (r.city || '').toLowerCase() === mapState.city.toLowerCase());
+    const onMap = shown.filter(hasLoc), missing = shown.filter(r => !hasLoc(r));
+    pins = onMap; placePins();
+    if (onMap.length) map.fitBounds(L.latLngBounds(onMap.map(r => [r.lat, r.lng])).pad(0.15), { maxZoom: 15, animate: !first });
+    first = false;
+    const food = onMap.filter(r => kindOf(r) === 'food').length, places = onMap.length - food;
+    $('#mcount').innerHTML = `<span class="grow">${!everything.length ? 'Nothing saved yet. Add restaurants and places, and they’ll appear here.'
+      : !onMap.length ? 'Nothing to show on the map for these filters.'
+      : [food && `🍽️ ${food} restaurant${food === 1 ? '' : 's'}`, places && `📍 ${places} place${places === 1 ? '' : 's'}`].filter(Boolean).join(' · ')}</span>
+      ${missing.length ? `<a class="link" href="#" id="mmiss">${missing.length} without a location</a>` : ''}`;
+    $('#mmiss') && ($('#mmiss').onclick = e => {
+      e.preventDefault();
+      sheet(`<h2>Not on the map yet</h2><p class="small muted">These don’t have a location saved. Open one, tap ✏️, then use “Look up by name” or “Paste coordinates”, and it will appear on the map.</p>
+        <ul class="list">${missing.map(r => `<li><span>${kindOf(r) === 'food' ? '🍽️' : chipIcon(r)}</span><a class="link grow" href="#/r/${esc(r.id)}">${esc(r.name)}</a><span class="small muted">${esc(r.city || '')}</span></li>`).join('')}</ul>`,
+        (el, close) => el.onclick = e => { if (e.target.closest('a')) close(); });
+    });
+  };
+  draw();
+  $('#mshow').onclick = e => { const c = e.target.closest('[data-show]'); if (!c) return; mapState.show = c.dataset.show; document.querySelectorAll('#mshow .chip').forEach(x => x.classList.toggle('on', x === c)); draw(); };
+  $('#mtrip').onchange = e => { mapState.trip = e.target.value; mapState.city = ''; draw(); };
+  $('#mcity').onclick = e => { const c = e.target.closest('[data-city]'); if (!c) return; mapState.city = c.dataset.city; draw(); };
+  let me;
+  $('#mme').onclick = async () => {
+    try {
+      toast('Finding you…');
+      const p = await myPosition();
+      if (me) me.setLatLng([p.lat, p.lng]); else me = L.circleMarker([p.lat, p.lng], { radius: 8, color: '#fff', weight: 3, fillColor: '#2563eb', fillOpacity: 1 }).bindTooltip('You are here').addTo(map);
+      map.setView([p.lat, p.lng], Math.max(map.getZoom(), 15));
+    } catch (err) { toast(err.message); }
+  };
+});
+
+// ======================================================================
 // BACKUP / SETTINGS
 // ======================================================================
 const blobToDataURL = b => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });
@@ -927,7 +1059,7 @@ route(/^#\/settings$/, async () => {
     <div class="card"><b>Restore</b><p class="small muted">Load a backup file. Matching items are updated; nothing else is deleted.</p>
       <button class="btn block" id="imp">⬆️ Restore from file</button></div>
     <div class="card"><b>Install on your phone</b><p class="small muted">In Chrome, tap ⋮ then "Add to Home screen" (or "Install app"). After that, open Wayfare from its icon; it works with no internet. Once installed, you can tap Share on any place in Google Maps and choose Wayfare to save it.</p></div>
-    <p class="small muted" style="text-align:center">Wayfare v0.12 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
+    <p class="small muted" style="text-align:center">Wayfare v0.13 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
   $('#upd').onclick = async e => {
     e.preventDefault();
     if (!window.swReg) { toast('Updates aren’t available here'); return; }
