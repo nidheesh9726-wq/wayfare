@@ -724,6 +724,7 @@ route(/^#\/r\/([^/]+)$/, async id => {
       ${maps ? `<a class="btn grow" href="${esc(maps)}" target="_blank" rel="noopener">📍 Maps</a>` : ''}
     </div>
     <div class="row" style="margin-top:8px">
+      ${hasLoc(r) ? `<a class="btn grow" href="#/map?focus=${esc(r.id)}">🗺️ View on map</a>` : ''}
       <button class="btn grow" id="visit">${r.visited ? '✅ Visited' : 'Mark visited'}</button>
     </div>
     ${r.visited || r.rating ? `<div class="card"><div class="small muted">Your rating</div><div class="starpick" id="sp">${[1, 2, 3, 4, 5].map(n => `<button data-n="${n}" class="${n <= (r.rating || 0) ? 'on' : ''}">★</button>`).join('')}</div></div>` : ''}
@@ -973,7 +974,7 @@ const saveMapState = () => { try { localStorage.setItem('mapState', JSON.stringi
 
 route(/^#\/map(?:\?(.*))?$/, async qs => {
   setTab('map'); setHeader('Map');
-  const want = new URLSearchParams(qs || '').get('trip');
+  const params = new URLSearchParams(qs || ''), want = params.get('trip'), focusId = params.get('focus');
   if (want) { Object.assign(mapState, { trip: want, city: '' }); saveMapState(); history.replaceState(null, '', '#/map'); }
   const [everything, trips] = await Promise.all([all('restaurants'), all('trips')]);
   trips.sort((a, b) => (b.start || '').localeCompare(a.start || ''));
@@ -1004,10 +1005,10 @@ route(/^#\/map(?:\?(.*))?$/, async qs => {
   const layer = L.layerGroup().addTo(map);
   onMapResize = () => { if ($('#map')) { fit(); map.invalidateSize(); } };
 
-  const pin = r => {
+  const pin = (r, focus) => {
     const k = kindOf(r);
     return L.divIcon({ className: '', iconSize: [34, 34], iconAnchor: [17, 17], popupAnchor: [0, -16],
-      html: `<div class="pin ${k}${r.visited ? ' seen' : ''}">${k === 'food' ? '🍽️' : chipIcon(r)}</div>` });
+      html: `<div class="pin ${k}${r.visited && !focus ? ' seen' : ''}${focus ? ' focus' : ''}">${k === 'food' ? '🍽️' : chipIcon(r)}</div>` });
   };
   const popup = r => {
     const k = kindOf(r), d = document.createElement('div'); d.className = 'mpop';
@@ -1021,11 +1022,16 @@ route(/^#\/map(?:\?(.*))?$/, async qs => {
   };
 
   // Pins that would sit on top of each other are shown as one numbered bubble; tap it to zoom in.
-  let pins = [];
+  // The spot opened with "View on map" keeps its own highlighted pin and is never grouped.
+  let pins = [], focusMarker = null;
   const placePins = () => {
-    layer.clearLayers();
+    layer.clearLayers(); focusMarker = null;
     const z = map.getZoom(), groups = [];
     for (const r of pins) {
+      if (r.id === focusId) {
+        focusMarker = L.marker([r.lat, r.lng], { icon: pin(r, true), title: r.name, zIndexOffset: 1000 }).bindPopup(() => popup(r), { minWidth: 200, maxWidth: 240 }).addTo(layer);
+        continue;
+      }
       const pt = map.project([r.lat, r.lng], z);
       const g = z < 17 && groups.find(g => g.pt.distanceTo(pt) < 36);
       if (g) g.items.push(r); else groups.push({ pt, items: [r] });
@@ -1071,6 +1077,19 @@ route(/^#\/map(?:\?(.*))?$/, async qs => {
     });
   };
   draw();
+  const focused = focusId && everything.find(r => r.id === focusId && hasLoc(r));
+  if (focused) {
+    // If the current filters hide this spot, clear them so it shows.
+    if (!pins.includes(focused)) {
+      Object.assign(mapState, { show: 'all', trip: '', city: '' });
+      document.querySelectorAll('#mshow .chip').forEach(x => x.classList.toggle('on', x.dataset.show === 'all'));
+      $('#mtrip').value = '';
+      draw();
+    }
+    map.setView([focused.lat, focused.lng], 16, { animate: false });
+    placePins();
+    focusMarker && focusMarker.openPopup();
+  }
   $('#mshow').onclick = e => { const c = e.target.closest('[data-show]'); if (!c) return; mapState.show = c.dataset.show; document.querySelectorAll('#mshow .chip').forEach(x => x.classList.toggle('on', x === c)); draw(); };
   $('#mtrip').onchange = e => { mapState.trip = e.target.value; mapState.city = ''; draw(); };
   $('#mcity').onclick = e => { const c = e.target.closest('[data-city]'); if (!c) return; mapState.city = c.dataset.city; draw(); };
@@ -1107,7 +1126,7 @@ route(/^#\/settings$/, async () => {
     <div class="card"><b>Restore</b><p class="small muted">Load a backup file. Matching items are updated; nothing else is deleted.</p>
       <button class="btn block" id="imp">⬆️ Restore from file</button></div>
     <div class="card"><b>Install on your phone</b><p class="small muted">In Chrome, tap ⋮ then "Add to Home screen" (or "Install app"). After that, open Wayfare from its icon; it works with no internet. Once installed, you can tap Share on any place in Google Maps and choose Wayfare to save it.</p></div>
-    <p class="small muted" style="text-align:center">Wayfare v0.14 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
+    <p class="small muted" style="text-align:center">Wayfare v0.15 · <a class="link" href="#" id="upd">Check for updates</a></p>`;
   $('#upd').onclick = async e => {
     e.preventDefault();
     if (!window.swReg) { toast('Updates aren’t available here'); return; }
